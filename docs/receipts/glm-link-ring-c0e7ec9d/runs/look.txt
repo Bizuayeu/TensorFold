@@ -1,0 +1,12 @@
+rcm1 loaded 56.2s; compile failed 0+0+0+0; disabled or fallback (rank 0) 0
+rch1 loaded 55.5s; compile failed 0+0+0+0; disabled or fallback (rank 0) 0
+rcr1 loaded 45.1s; compile failed 0+0+0+0; disabled or fallback (rank 0) 0
+rcb1 loaded 44.7s; compile failed 0+0+0+0; disabled or fallback (rank 0) 0
+rcm2 loaded 44.5s; compile failed 0+0+0+0; disabled or fallback (rank 0) 0
+rch2 loaded 44.7s; compile failed 0+0+0+0; disabled or fallback (rank 0) 0
+rcr2 loaded 45.5s; compile failed 0+0+0+0; disabled or fallback (rank 0) 0
+rcb2 loaded 44.8s; compile failed 0+0+0+0; disabled or fallback (rank 0) 0
+rcr3 loaded 45.4s; compile failed 0+0+0+0; disabled or fallback (rank 0) 0
+rcb3 loaded 44.8s; compile failed 0+0+0+0; disabled or fallback (rank 0) 0
+rcr4 loaded 45.0s; compile failed 0+0+0+0; disabled or fallback (rank 0) 0
+rcb4 loaded 44.8s; compile failed 0+0+0+0; disabled or fallback (rank 0) 0

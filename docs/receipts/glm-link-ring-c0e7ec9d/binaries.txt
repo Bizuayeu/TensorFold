@@ -1,0 +1,8 @@
+main 61f2746d8a5058212c07b3f690823f18a99acf3c
+  tensorfold-native: 8bb78df3ad8c72c6b7f280b8b34868fe82df6b76cc40af587eb18b724ba9f421
+this change, the tree of c0e7ec9d41 (6c85ffd1447b937e93747d254cce937cee9c80ef) on that main:
+  tensorfold-native: cc5dfef0d75359fbb26d1985f22dc050f7371abf28a5fe7328dd2d522f304eca
+  tf-cuda-test: e08a3bded616444e2d67a7503651e131fffb0c156508a3677a27363b84b3af17
+Each built with an empty Zig global cache under setarch -R: Zig 0.17.0, nvcc 13.3 (V13.3.73), -Dsm=121.
+Kernel images: main 199, this change 237 (its tests add more); every one of main's is among this change's, byte-equal
+but 2 whose SASS is the same.
