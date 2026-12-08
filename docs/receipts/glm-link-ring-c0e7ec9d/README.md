@@ -66,5 +66,6 @@ logprobs; the GPU checks compare logits), or a resumed prompt against a fresh on
 - `check/`: `CASE-rR.txt`, each rank's engine lines and verdict, for `sb`, `sr`, `sg` (solo on bi, ring, gather) and
   `pb`, `pr`, `pg` (paired).
 - `earlier/0d116cde/`: `nccl-counts.txt`, `prompt-spans.txt`.
-- `tools/`: the clients above; `bench_concurrent.py` is upstream's.
+- `tools/`: the clients above (`bench_concurrent.py` is upstream's), and `link_graphs.py`, which wrote this ring's
+  `TF_GLM_LINK_GRAPHS` files.
 - `binaries.txt`, `SHA256SUMS`.
