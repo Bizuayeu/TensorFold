@@ -8,12 +8,6 @@ pub const layers = [_]usize{ 5, 14, 24, 33, 42 };
 /// df_tap's D: the hidden size of a residual stream and of a tap slot.
 pub const hidden = 4096;
 
-/// Layer `j`'s tap slot, or null when DFlash2 does not read layer `j`.
-pub fn slot(j: usize) ?i32 {
-    for (layers, 0..) |l, i| if (l == j) return @intCast(i);
-    return null;
-}
-
 /// Where a forward's taps go: rows [R][5 * hidden] bf16 at `out`, through glm_dflash's df_tap.
 pub const Taps = struct {
     f: cuda.Function,
@@ -22,11 +16,15 @@ pub const Taps = struct {
     hidden: usize = hidden,
     streams: usize = 4, // the residual's
 
+    /// Layer `j`'s tap slot, or null when the drafter does not read it.
+    pub fn slot(t: Taps, j: usize) ?i32 {
+        for (t.layers, 0..) |l, i| if (l == j) return @intCast(i);
+        return null;
+    }
+
     /// After layer `j` (nothing off the tapped ones): rows lo..lo + n of residual `x` (bf16 [rows][streams][hidden]).
     pub fn at(t: Taps, s: cuda.Stream, j: usize, x: u64, lo: usize, n: usize) !void {
-        const k: i32 = for (t.layers, 0..) |l, i| {
-            if (l == j) break @intCast(i);
-        } else return;
+        const k = t.slot(j) orelse return;
         if (n == 0) return;
         var a: cuda.Args = .{};
         a.add(x + lo * t.streams * t.hidden * 2);
