@@ -53,10 +53,13 @@ const defaults = [_][2][:0]const u8{
     .{ "TF_KV_PAGES", "off" },
     .{ "TF_GLM_PROMPT_PAIR", "0" },
     .{ "TF_GLM_MULTI_FILL", "0" }, // a pass over two prompts has one stream's second keys
+    .{ "TF_GLM_SHARED", "0" }, // nor has a round's pass over several streams
 };
 
 /// Every rank's open: a window a stream, and prompts one at a time.
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
     for (defaults) |d| _ = env.setenv(d[0], d[1], 0);
+    const shared = std.mem.span(std.c.getenv("TF_GLM_SHARED") orelse "0");
+    if (!std.mem.eql(u8, shared, "0")) return error.LoopSetting; // nothing later refuses it before a round fails
     return native.open(gpa, io, ctx, dir, kernels, o);
 }
