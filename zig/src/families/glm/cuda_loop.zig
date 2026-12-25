@@ -27,7 +27,7 @@ fn has(c: *const cfg.Config) bool {
 pub fn refused(c: *const cfg.Config, layers: usize, o: anytype) !void {
     if (!has(c)) return;
     const s = &o.settings;
-    if (s.pages or s.kv8 or s.solo or s.pair or s.graphs or s.kv_host != 0 or s.kv_split or o.mtp or o.drafter) return error.LoopSetting;
+    if (s.pages or s.kv8 or s.solo or s.pair or s.graphs or s.kv_host != 0 or s.kv_split or o.drafter) return error.LoopSetting;
     if (s.dense_bits != 16 or s.head_bits != 16) return error.LoopSetting;
     if (layers != c.layers and layers > c.loop.prelude + c.loop.body) return error.LoopCutShort; // a cut inside the coda
 }
@@ -303,8 +303,9 @@ test "GLM-5.4 config: each setting the loop does not carry is refused, weights p
     try refused(&c, 78, &O{});
     try refused(&c, 54, &O{});
     try std.testing.expectError(error.LoopCutShort, refused(&c, 55, &O{}));
+    try refused(&c, 78, &O{ .mtp = true });
     var each: [11]O = @splat(.{});
-    each[0].mtp = true;
+    each[0].settings.kv_host = 2;
     each[1].drafter = true;
     each[2].settings.dense_bits = 4;
     each[3].settings.head_bits = 8;

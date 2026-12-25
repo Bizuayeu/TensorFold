@@ -184,10 +184,7 @@ pub const Engine = struct {
         const block32 = if (is_tfq3 or exl3.isExl3(gpa, text) or @import("cuda_admit.zig").plain(gpa, text)) null else try @import("cuda_experts.zig").wantsBlock32(gpa, text);
         var m = try fw.Modules.load(d, ctx, block32, c.rope != 0, is_tfq3);
         errdefer m.deinit();
-        if (c.exl3_mul1) {
-            m.mul1 = try @import("cuda_mul1.zig").Runtime.init(d);
-            try m.exl3.loadItemKernels(); // gate/up sums and down with its end, a program each: the same bits
-        }
+        if (c.exl3_mul1) m.mul1 = try @import("cuda_mul1.zig").Runtime.init(d);
         const pair = prompt_pair.wanted(o.settings.pair, o.settings.solo, world);
         const joint_experts = pair and o.settings.pair_experts;
         var pieces = try fw.Pieces.init(d, o.settings.pieces, pair, o.settings.prefill_overlap and o.drafter and world == 2 and !c.dsa);

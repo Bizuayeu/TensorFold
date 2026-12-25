@@ -6,6 +6,7 @@ const formats = @import("cuda_formats.zig");
 const weights = @import("cuda_weights.zig");
 const quant = @import("cuda_quant.zig");
 const q4 = @import("cuda_q4.zig");
+const projection = @import("cuda_proj.zig");
 
 const prefix = "model.language_model.";
 
@@ -17,18 +18,23 @@ pub fn load(L: anytype, head_ck: *core.Checkpoint) !weights.Mtp {
     const post_norm = try L.norm("layers.{d}.post_attention_layernorm.weight", .{i}, "layers.{d}.post_norm");
     const layer_w: weights.Layer = .{ .index = i, .attn_hc = weights.none, .ffn_hc = weights.none, .in_norm = in_norm, .post_norm = post_norm, .mixer = .{ .mla = try L.dsa(i) }, .ffn = .{ .moe = try L.moeLayer(i) } };
     L.ck.release();
-    var out: [4]u64 = undefined;
-    for (&out, [_][]const u8{ "enorm.weight", "hnorm.weight", "eh_proj.weight", "shared_head.norm.weight" }, [_][]const u8{ "enorm", "hnorm", "eh", "norm" }) |*p, name, what| {
+    var out: [3]u64 = undefined;
+    for (&out, [_][]const u8{ "enorm.weight", "hnorm.weight", "shared_head.norm.weight" }, [_][]const u8{ "enorm", "hnorm", "norm" }) |*p, name, what| {
         try L.whole(try L.get("layers.{d}.{s}", .{ i, name }), .bf16);
         p.* = try L.put("mtp.{s}", .{what});
     }
-    return .{ .enorm = out[0], .hnorm = out[1], .eh = out[2], .norm = out[3], .layer = layer_w, .draft = try draft(L, head_ck) };
+    const eh: projection.Proj = if (c.exl3_mul1) .{ .exl3 = try @import("cuda_mul1_load.zig").single(L, "layers.{d}.eh_proj", .{i}, 2 * @as(usize, c.hidden), c.hidden) } else bf16: {
+        try L.whole(try L.get("layers.{d}.eh_proj.weight", .{i}), .bf16);
+        break :bf16 .{ .bf16 = try L.put("mtp.eh", .{}) };
+    };
+    return .{ .enorm = out[0], .hnorm = out[1], .eh = eh, .norm = out[2], .layer = layer_w, .draft = try draft(L, head_ck) };
 }
 
 /// The draft head's temporary quantizer inputs stay owned until packing completes or its stream drains on error.
 pub fn draft(L: anytype, head_ck: *core.Checkpoint) !@import("cuda_tfq3.zig").DraftHead {
     if (L.w.head == .tfq3) return .{ .tfq3 = L.w.head.tfq3 };
     if (L.w.head == .tfq5) return .{ .tfq5 = L.w.head.tfq5 };
+    if (L.w.head == .exl3) return .{ .exl3 = L.w.head.exl3 }; // stored packed: drafts read it as it is
     const c = &L.w.config;
     // the draft head: quantize4 of the head's bf16 rows (an MXFP8 head's widened exactly), then make_q4's tiling
     const qk = L.tools.quant orelse return error.NoQuantizer;

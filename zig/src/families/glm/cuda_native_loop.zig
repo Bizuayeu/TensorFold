@@ -55,10 +55,8 @@ const defaults = [_][2][:0]const u8{
     .{ "TF_GLM_MULTI_FILL", "0" }, // a pass over two prompts has one stream's second keys
 };
 
-/// Every rank's open: no drafts, a window a stream, and prompts one at a time.
+/// Every rank's open: a window a stream, and prompts one at a time.
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
     for (defaults) |d| _ = env.setenv(d[0], d[1], 0);
-    var plain = o;
-    plain.drafts = false;
-    return native.open(gpa, io, ctx, dir, kernels, plain);
+    return native.open(gpa, io, ctx, dir, kernels, o);
 }
