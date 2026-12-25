@@ -81,6 +81,8 @@ fn runtime(d: *cuda.Driver) Runtime {
     r.dense.lin.midm = false;
     r.dense.lin.rot_in = Record.function(d, 1);
     for (&r.dense.lin.fns) |*f| f.* = Record.function(d, 2);
+    r.dense.lin.rot_group = Record.function(d, 3);
+    for (&r.dense.lin.group) |*f| f.* = Record.function(d, 4);
     return r;
 }
 
@@ -94,7 +96,7 @@ test "GLM EXL3: mul1 composed prompt and decode calls preserve all rows without 
     for (pair) |w| try r.reserve(s, w);
     const before = Record.allocs;
     var set: glue.Set = .{ .glue = undefined, .mul1 = &r };
-    for ([_]usize{ 1, 17, 127, 128, 129, 257 }) |rows| for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |prompt| {
+    for ([_]usize{ 17, 127, 128, 145, 273 }) |rows| for ([_]bool{ false, true }) |wide| for ([_]bool{ false, true }) |prompt| {
         set.prompt = prompt;
         Record.elements = 0;
         Record.copies = 0;
@@ -122,7 +124,24 @@ test "GLM EXL3: mul1 composed prompt and decode calls preserve all rows without 
     try t.expectError(error.ShapeMismatch, projection.matmul(set, s, .{ .exl3_pair = pair }, 0, 4096, 0, 0, 1, 2047, 4096, false));
 }
 
-test "GLM-5.4 pack: kv_a runs its 640 stored outputs and writes 576; another padding is refused" {
+test "GLM EXL3: a chunk's lone row is read and written in place, whatever the row pitch" {
+    var d = driver();
+    const s: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(0x51) };
+    Record.stream = s.handle;
+    var r = runtime(&d);
+    defer r.deinit();
+    const w = weight(4096, 1536, 8);
+    try r.reserve(s, w);
+    for ([_][2]usize{ .{ 1, 0 }, .{ 129, 2 }, .{ 257, 4 } }) |c| { // rows, copies: two a full chunk, none for the last row
+        Record.copies = 0;
+        Record.elements = 0;
+        try r.run(s, w, 0x1000, 4104, 0x2000, 2048, c[0], false, false);
+        try t.expectEqual(c[0] * 1536, Record.elements);
+        try t.expectEqual(c[1], Record.copies);
+    }
+}
+
+test "GLM-5.4 pack: q_a and kv_a run as one launch to 16 rows, kv_a writing 576 of its 640; another padding is refused" {
     var d = driver();
     const s: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(0x51) };
     Record.stream = s.handle;
@@ -131,20 +150,30 @@ test "GLM-5.4 pack: kv_a runs its 640 stored outputs and writes 576; another pad
     const pair = [_]cuda.exl3.Weight{ weight(6144, 2048, 8), weight(6144, 640, 8) };
     for (pair) |w| try r.reserve(s, w);
     const set: glue.Set = .{ .glue = undefined, .mul1 = &r };
-    for ([_]usize{ 1, 129 }) |rows| {
+    // rows, launches, copies: apart without the group's scratch or past 16 rows, else one rotation and one projection
+    const Case = struct { rows: usize, grouped: bool, launches: usize, copies: usize };
+    for ([_]Case{
+        .{ .rows = 1, .grouped = false, .launches = 4, .copies = 1 },
+        .{ .rows = 1, .grouped = true, .launches = 2, .copies = 1 },
+        .{ .rows = 16, .grouped = true, .launches = 2, .copies = 2 },
+        .{ .rows = 17, .grouped = true, .launches = 4, .copies = 2 },
+    }) |c| {
+        if (c.grouped) try r.reservePair(s, pair);
+        const before = Record.allocs;
         Record.copies = 0;
-        Record.elements = 0;
-        try projection.matmul(set, s, .{ .exl3_pair = pair }, 0x1000, 6144, 0x2000, 0, rows, 2624, 6144, false);
-        const chunks = std.math.divCeil(usize, rows, 128) catch unreachable;
-        try t.expectEqual(rows * 2688, Record.elements);
-        try t.expectEqual(2 * chunks, Record.copies);
+        Record.launches = 0;
+        try projection.matmul(set, s, .{ .exl3_pair = pair }, 0x1000, 6144, 0x2000, 0, c.rows, 2624, 6144, false);
+        try t.expectEqual(c.launches, Record.launches);
+        try t.expectEqual(c.copies, Record.copies);
+        try t.expectEqual(before, Record.allocs);
         const last = Record.copied[Record.copies - 1];
         try t.expectEqual(@as(usize, 576 * 2), last.width);
-        try t.expectEqual(@as(usize, 640 * 2), last.src_pitch);
-        try t.expectEqual(@as(usize, 2624 * 2), last.dst_pitch);
-        try t.expectEqual(@as(u64, 0x2000) + (2048 + (chunks - 1) * 128 * 2624) * 2, last.dst);
+        try t.expectEqual(@as(u64, 0x2000 + 2048 * 2), last.dst);
+        try t.expectEqual(c.rows, last.height);
+        if (c.rows > 1) try t.expectEqual(@as(usize, 640 * 2), last.src_pitch);
+        if (c.rows > 1) try t.expectEqual(@as(usize, 2624 * 2), last.dst_pitch);
     }
-    for ([_]usize{ 2048, 2560, 2689 }) |n|
+    for ([_]usize{ 2048, 2560, 2623, 2689 }) |n|
         try t.expectError(error.ShapeMismatch, projection.matmul(set, s, .{ .exl3_pair = pair }, 0, 6144, 0, 0, 1, n, 6144, false));
 }
 

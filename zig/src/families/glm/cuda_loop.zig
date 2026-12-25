@@ -162,6 +162,7 @@ pub fn whole(f: *const fw.Forward, R: usize) !void {
     const loop = c.loop;
     const layers: u32 = @intCast(f.ranks[0].w.layers.len);
     const runs = if (layers == c.layers) loop.runs() else layers;
+    const pf = f.prefetch();
     for (f.ranks) |r| {
         if (r.segs.len > 0) return error.LoopSetting;
         try r.st.loop.?.ready(f.stream, r.st.caches[@min(loop.prelude, layers)..@min(loop.prelude + loop.body, layers)], r.st.pos, R);
@@ -185,17 +186,25 @@ pub fn whole(f: *const fw.Forward, R: usize) !void {
             } else try second(k, f.stream, a, r, j, R);
             try dsa_block.fill(f.set(), f.stream, a, r.b.dsa, 0, R, fw.Forward.slot(r, R));
         }
+        if (f.prof) |p| p.mark(f.stream, .mla);
+        if (pf) |p| try p.fork(f.stream, j, .f);
         try resolve(f, R);
+        if (f.prof) |p| p.mark(f.stream, .gather_a);
         for (f.ranks) |r| {
             const l = r.w.layers[j];
             try f.pre(r, l.ffn_hc, l.post_norm, R);
             try f.ffn(r, l, R, fw.Forward.slot(r, R));
         }
+        if (f.prof) |p| p.mark(f.stream, if (f.ranks[0].w.layers[j].ffn == .dense) .dense else .shared);
+        // site n of a layer reads the one after it: name the one before the next run's
+        if (pf) |p| if (run + 1 < runs) try p.fork(f.stream, loop.layerOf(run + 1) - 1, .n);
         try resolve(f, R);
+        if (f.prof) |p| p.mark(f.stream, .gather_b);
         if (looped and j + 1 == loop.prelude + loop.body) if (layers == c.layers) for (f.ranks) |r|
             try gate(f, r, cycle, R);
     }
     for (f.ranks) |r| try glue.streamMean(f.set(), f.stream, r.b.x, r.b.hidden, R, c.hidden, c.hc);
+    if (pf) |p| try p.join(f.stream);
 }
 
 fn resolve(f: *const fw.Forward, R: usize) !void {
@@ -210,6 +219,7 @@ fn second(k: dsa_block.Kernels, stream: cuda.Stream, layer: dsa_block.Layer, r: 
     var l = layer;
     l.index.own = false; // it reads the first cycle's picks, and keeps no index keys
     try dsa_block.prepareKernels(k, stream, l, s, r.b.normed, c.hidden, rows, false);
+    dsa_block.windowMark(k, stream, .project);
     const first = st.caches[j].lc;
     const keys = &st.loop.?;
     const set = try keys.at(j - c.loop.prelude, first);
@@ -218,6 +228,7 @@ fn second(k: dsa_block.Kernels, stream: cuda.Stream, layer: dsa_block.Layer, r: 
     try dsa_block.ropeQueries(k.set, stream, l, s, rows, st.pos_dev);
     try keyLists(k, stream, r, j, rows);
     try latent.sparseAttentionFormat(k.set, stream, s.qa, first, 0, .{}, s.tokens, s.counts, c.keyWidth() + c.loop.window, s.partials, s.ol, rows, l.heads, l.row(), l.scale());
+    dsa_block.windowMark(k, stream, .attend);
     try latent.expandV(k.set, stream, s.ol, l.wv, s.vn, rows, l.heads, l.dv, l.lw);
 }
 

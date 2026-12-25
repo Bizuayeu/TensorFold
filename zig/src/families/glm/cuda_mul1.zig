@@ -53,6 +53,54 @@ pub const Runtime = struct {
         return r.runFirst(stream, w, x, ldx, out, ldy, rows, wide, prompt, w.n);
     }
 
+    /// Two projections of one input into consecutive columns of each row, the second's first `rest`. Up to 16 rows of
+    /// 4-bit weights take one rotation and one launch (exl3.Linear.matmulGroup: each keeps its own bits).
+    pub fn runPair(r: *const Runtime, stream: cuda.Stream, ws: [2]cuda.exl3.Weight, x: u64, ldx: usize, out: u64, ldy: usize, rows: usize, wide: bool, prompt: bool, rest: usize) !void {
+        const elem: usize = if (wide) 4 else 2;
+        const n0: usize = ws[0].n;
+        const n1: usize = ws[1].n;
+        const second = out + n0 * elem;
+        if (!r.pairs(ws, rows) or (rows > 1 and ldx != ws[0].k)) {
+            try r.run(stream, ws[0], x, ldx, out, ldy, rows, wide, prompt);
+            return r.runFirst(stream, ws[1], x, ldx, second, ldy, rows, wide, prompt, rest);
+        }
+        if (rest == 0 or rest > n1 or ldy < n0 + rest) return error.RowStride;
+        const xh = r.dense.xh.?.ptr;
+        const z: u64 = if (r.dense.z) |b| b.ptr else 0;
+        const held = (r.output orelse return error.Exl3Scratch).ptr;
+        const y: cuda.exl3.DType = if (wide) .f32 else .bf16;
+        if (rows == 1) { // the first in its place; a padded second beside it first
+            const ys = [2]u64{ out, if (rest == n1) second else held };
+            try r.dense.lin.matmulGroup(stream, &ws, x, .bf16, 1, &ys, y, xh, z, r.dense.counters.?.ptr);
+            if (rest != n1) try copy(stream, second, rest * elem, held, rest * elem, rest * elem, 1);
+            return;
+        }
+        const ys = [2]u64{ held, held + rows * n0 * elem };
+        try r.dense.lin.matmulGroup(stream, &ws, x, .bf16, rows, &ys, y, xh, z, r.dense.counters.?.ptr);
+        try copy(stream, out, ldy * elem, ys[0], n0 * elem, n0 * elem, rows);
+        try copy(stream, second, ldy * elem, ys[1], n1 * elem, rest * elem, rows);
+    }
+
+    /// Whether `ws` run as one group at `rows`: a shape the kernel takes and scratch `reservePair` made.
+    fn pairs(r: *const Runtime, ws: [2]cuda.exl3.Weight, rows: usize) bool {
+        if (!cuda.exl3.groupable(&ws, rows)) return false;
+        const L = cuda.exl3.Linear;
+        const zb = L.zBytes(ws[0], rows) + L.zBytes(ws[1], rows);
+        const have = struct {
+            fn f(b: ?cuda.DeviceBuffer, n: usize) bool {
+                return n == 0 or (b != null and b.?.len >= n);
+            }
+        }.f;
+        return have(r.dense.xh, 2 * rows * ws[0].k * 2) and have(r.dense.z, zb) and
+            have(r.dense.counters, L.counterBytes(ws[0]) + L.counterBytes(ws[1])) and
+            have(r.output, rows * (@as(usize, ws[0].n) + ws[1].n) * 4);
+    }
+
+    /// `reserve` for a pair `runPair` launches at once.
+    pub fn reservePair(r: *Runtime, stream: cuda.Stream, ws: [2]cuda.exl3.Weight) !void {
+        try r.dense.reserveGroup(stream, &ws);
+    }
+
     /// `run` that writes each row's first `cols` outputs: a projection stored padded to whole 128-blocks.
     pub fn runFirst(r: *const Runtime, stream: cuda.Stream, w: cuda.exl3.Weight, x: u64, ldx: usize, out: u64, ldy: usize, rows: usize, wide: bool, prompt: bool, cols: usize) !void {
         _ = prompt; // Dense.prompt and Dense.decode both use the same 128-row linear calls.
@@ -71,10 +119,11 @@ pub const Runtime = struct {
         while (start < rows) : (start += 128) {
             const count = @min(rows - start, 128);
             const src = x + start * ldx * 2;
-            const contiguous_in = if (ldx == w.k) src else input.ptr;
-            if (ldx != w.k) try copy(stream, input.ptr, w.k * 2, src, ldx * 2, w.k * 2, count);
+            const packed_in = ldx == w.k or count == 1;
+            const contiguous_in = if (packed_in) src else input.ptr;
+            if (!packed_in) try copy(stream, input.ptr, w.k * 2, src, ldx * 2, w.k * 2, count);
             const dest = out + start * ldy * elem;
-            const whole = cols == w.n and ldy == w.n;
+            const whole = cols == w.n and (ldy == w.n or count == 1);
             const contiguous = if (whole) dest else output.ptr;
             try r.dense.lin.matmul(stream, w, contiguous_in, .bf16, count, contiguous, if (wide) .f32 else .bf16, r.dense.xh.?.ptr, if (r.dense.z) |b| b.ptr else 0, r.dense.counters.?.ptr);
             if (!whole) try copy(stream, dest, ldy * elem, output.ptr, w.n * elem, cols * elem, count);

@@ -140,10 +140,17 @@ pub fn fill(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize,
 /// The block up to its out_proj (s.vn holds the expanded rows).
 pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, x: u64, x_stride: usize, rows: usize, pos: u64, host_pos: usize, nch: usize, part_rows: usize) !void {
     try prepareMode(k.set, stream, l, s, x, x_stride, rows, sparseRows(l, host_pos, rows), k.prof, false, k.columns);
+    windowMark(k, stream, .project);
     try attend(k, stream, l, c, s, 0, rows, pos, host_pos, nch, part_rows);
+    windowMark(k, stream, .attend);
     const stamp = prof.span(k.prof, stream, .projections);
     defer stamp.end();
     try latent.expandV(k.set, stream, s.ol, l.wv, s.vn, rows, l.heads, l.dv, l.lw);
+}
+
+/// A verify window's time so far belongs to `section`; prompt chunks have their own trace.
+pub fn windowMark(k: Kernels, stream: cuda.Stream, section: prof.Section) void {
+    if (k.prof) |p| if (!k.set.prompt) p.mark(stream, section);
 }
 
 /// Whether a sequence at `host_pos` has rows past the dense limit among its next `rows` (the sparse pass).

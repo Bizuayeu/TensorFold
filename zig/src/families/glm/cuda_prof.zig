@@ -3,9 +3,9 @@ const std = @import("std");
 const cuda = @import("cuda");
 pub const prompt_trace = @import("cuda_prompt_trace.zig");
 
-pub const Section = enum { gate, embed, kda, mla, gather_a, dense, router, routed, shared, gather_b, head, draw, mtp, commit };
-const names = [_][]const u8{ "gate", "embed", "kda", "mla", "gather_a", "dense", "router", "routed", "shared", "gather_b", "head", "draw", "mtp", "commit" };
-const max_marks = 512;
+pub const Section = enum { gate, embed, kda, mla, gather_a, dense, router, routed, shared, gather_b, head, draw, mtp, commit, project, attend };
+const names = [_][]const u8{ "gate", "embed", "kda", "mla", "gather_a", "dense", "router", "routed", "shared", "gather_b", "head", "draw", "mtp", "commit", "project", "attend" };
+pub const max_marks = 1024; // GLM-5.4: six a layer run, 106 runs
 
 pub const Prof = struct {
     d: *const cuda.Driver,
@@ -153,13 +153,13 @@ test "a profiler whose first, middle or last event fails destroys the events it 
     }
 }
 
-test "a profiler destroys all 513 of its events" {
+test "a profiler destroys every one of its events" {
     var d: cuda.Driver = undefined;
     d.api.cuEventCreate = Counted.create;
     d.api.cuEventDestroy_v2 = Counted.destroy;
     Counted.live = 0;
     const p = try Prof.init(&d, std.testing.io);
-    try std.testing.expectEqual(@as(usize, 513), Counted.live);
+    try std.testing.expectEqual(@as(usize, max_marks + 1), Counted.live);
     p.deinit();
     try std.testing.expectEqual(@as(usize, 0), Counted.live);
 }

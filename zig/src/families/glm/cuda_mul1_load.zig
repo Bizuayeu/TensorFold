@@ -68,12 +68,18 @@ pub fn cut(L: anytype, comptime name: []const u8, args: anytype, k: usize, n: us
 
 /// Two projections with independent rotations; their rounded outputs occupy consecutive columns of each row.
 pub fn pair(L: anytype, comptime first: []const u8, comptime second: []const u8, args: anytype, k: usize, n0: usize, n1: usize) !projection.Proj {
-    return .{ .exl3_pair = .{ try single(L, first, args, k, n0), try single(L, second, args, k, stored(n1)) } };
+    return grouped(L, .{ try single(L, first, args, k, n0), try single(L, second, args, k, stored(n1)) });
 }
 
 /// `pair` by one rank's outputs `ns` of each (gate and up).
 pub fn pairCut(L: anytype, comptime first: []const u8, comptime second: []const u8, args: anytype, k: usize, n: usize, ns: Span) !projection.Proj {
-    return .{ .exl3_pair = .{ try cut(L, first, args, k, n, full(k), ns), try cut(L, second, args, k, n, full(k), ns) } };
+    return grouped(L, .{ try cut(L, first, args, k, n, full(k), ns), try cut(L, second, args, k, n, full(k), ns) });
+}
+
+/// The pair with the scratch its one launch takes.
+fn grouped(L: anytype, ws: [2]cuda.exl3.Weight) !projection.Proj {
+    if (@hasField(@TypeOf(L.*), "tools")) if (L.tools.mul1) |r| try r.reservePair(L.stream, ws);
+    return .{ .exl3_pair = ws };
 }
 
 test {
