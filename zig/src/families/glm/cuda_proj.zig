@@ -27,10 +27,12 @@ pub fn matmul(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usi
             return r.run(stream, q, x, x_stride, out, n, m, wide, set.prompt);
         },
         .exl3_pair => |p| {
-            if (p[0].k != k or p[1].k != k or p[0].n + p[1].n != n) return error.ShapeMismatch;
+            if (p[0].k != k or p[1].k != k or n <= p[0].n) return error.ShapeMismatch;
+            const rest = n - p[0].n; // the second's outputs, stored padded to whole 128-blocks (kv_a: 576 of 640)
+            if (rest % 64 != 0 or std.mem.alignForward(usize, rest, 128) != p[1].n) return error.ShapeMismatch;
             const r = set.mul1 orelse return error.FormatNotLoaded;
             try r.run(stream, p[0], x, x_stride, out, n, m, wide, set.prompt);
-            return r.run(stream, p[1], x, x_stride, out + @as(usize, p[0].n) * (if (wide) @as(usize, 4) else 2), n, m, wide, set.prompt);
+            return r.runFirst(stream, p[1], x, x_stride, out + @as(usize, p[0].n) * (if (wide) @as(usize, 4) else 2), n, m, wide, set.prompt, rest);
         },
         .bf16 => |p| return b16.matmul(set, stream, x, x_stride, p, out, part, m, n, k, wide),
         .fp8g, .mxfp8 => |q| {

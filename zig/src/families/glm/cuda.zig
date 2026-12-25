@@ -60,6 +60,7 @@ pub const copy_policy = @import("cuda_copy_policy.zig");
 pub const lane_costs = @import("cuda_lane_costs.zig");
 pub const native = @import("cuda_native.zig");
 pub const native_dsa = @import("cuda_native_dsa.zig"); // full GLM-5.3 (glm_moe_dsa)
+pub const native_loop = @import("cuda_native_loop.zig"); // GLM-5.4 (glm_loop), text
 pub const snapshots = @import("cuda_snapshots.zig");
 pub const kv_host = @import("cuda_kv_host.zig");
 pub const pdl = @import("cuda_pdl.zig");
@@ -168,6 +169,7 @@ test {
     _ = @import("cuda_zero_budget_test.zig");
     _ = native;
     _ = native_dsa;
+    _ = native_loop;
     _ = @import("cuda_engine_shares.zig");
     _ = @import("cuda_qpack.zig");
     _ = share;

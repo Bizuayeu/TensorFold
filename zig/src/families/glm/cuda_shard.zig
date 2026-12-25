@@ -106,7 +106,7 @@ pub fn withDsaColumns(c: *const Config, first: usize, total: usize, world: usize
 pub const Decls = struct { kda: shard.Decl, mla: shard.Decl, dense: shard.Decl, moe: shard.Decl, shared: shard.Decl, vocab: shard.Decl };
 
 pub fn decls(c: *const Config) Decls {
-    const u: usize = if (c.tfq_align) 128 else unit;
+    const u: usize = if (c.tfq_align or c.exl3_mul1) 128 else unit; // whole rotation blocks
     return .{
         .kda = .{ .kind = .column, .unit = 1 },
         .mla = .{ .kind = .column, .unit = 1 },

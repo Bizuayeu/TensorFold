@@ -268,9 +268,10 @@ const Loader = struct {
     fn dense(L: *Loader, i: u32) !mlp.Layer {
         const c = &L.w.config;
         if (c.exl3_mul1) {
-            const gu = try mul1.pair(L, "layers.{d}.mlp.gate_proj", "layers.{d}.mlp.up_proj", .{i}, c.hidden, c.dense_inter, c.dense_inter);
-            const down = try mul1.single(L, "layers.{d}.mlp.down_proj", .{i}, c.dense_inter, c.hidden);
-            return .{ .w = .{ .exl3 = .{ .gu = gu.exl3_pair, .down = down } }, .width = c.dense_inter, .dims = c.hidden, .limit = c.swiglu_limit };
+            const s = L.w.share.dense;
+            const gu = try mul1.pairCut(L, "layers.{d}.mlp.gate_proj", "layers.{d}.mlp.up_proj", .{i}, c.hidden, c.dense_inter, s);
+            const down = try mul1.cut(L, "layers.{d}.mlp.down_proj", .{i}, c.dense_inter, c.hidden, s, .{ .lo = 0, .hi = c.hidden });
+            return .{ .w = .{ .exl3 = .{ .gu = gu.exl3_pair, .down = down } }, .width = s.len(), .dims = c.hidden, .limit = c.swiglu_limit };
         }
         const s = L.w.share.dense;
         const d = c.hidden;
@@ -391,8 +392,8 @@ const Loader = struct {
         const sh = L.w.share.shared;
         const sw: []const formats.Format = if (i == c.layers) &.{ .bf16, .fp8_pb, .mxfp8 } else &.{ .bf16, .fp8_pb }; // MTP's MXFP8
         const gu_parts = [_]formats.Part{ .{ .rel = "mlp.shared_experts.gate_proj", .rows = .{ sh.lo, sh.hi } }, .{ .rel = "mlp.shared_experts.up_proj", .rows = .{ sh.lo, sh.hi } } };
-        const gu = if (c.exl3_mul1) try mul1.pair(L, "layers.{d}.mlp.shared_experts.gate_proj", "layers.{d}.mlp.shared_experts.up_proj", .{i}, d, c.shared_inter, c.shared_inter) else try formats.cutProj(L, L.prefix, i, &gu_parts, sw, "layers.{d}.moe.shared.gu");
-        const sd: projection.Proj = if (c.exl3_mul1) .{ .exl3 = try mul1.single(L, "layers.{d}.mlp.shared_experts.down_proj", .{i}, c.shared_inter, d) } else try formats.cutProj(L, L.prefix, i, &.{.{ .rel = "mlp.shared_experts.down_proj", .cols = .{ sh.lo, sh.hi } }}, sw, "layers.{d}.moe.shared.down");
+        const gu = if (c.exl3_mul1) try mul1.pairCut(L, "layers.{d}.mlp.shared_experts.gate_proj", "layers.{d}.mlp.shared_experts.up_proj", .{i}, d, c.shared_inter, sh) else try formats.cutProj(L, L.prefix, i, &gu_parts, sw, "layers.{d}.moe.shared.gu");
+        const sd: projection.Proj = if (c.exl3_mul1) .{ .exl3 = try mul1.cut(L, "layers.{d}.mlp.shared_experts.down_proj", .{i}, c.shared_inter, d, sh, .{ .lo = 0, .hi = d }) } else try formats.cutProj(L, L.prefix, i, &.{.{ .rel = "mlp.shared_experts.down_proj", .cols = .{ sh.lo, sh.hi } }}, sw, "layers.{d}.moe.shared.down");
         return .{
             .router = router,
             .bias = bias,
@@ -481,7 +482,7 @@ fn recipeTable(r: *const core.modelopt.Recipes) ?*const core.modelopt.Recipes {
 /// weights.load: embedding, layers, final norm, head rows (bf16, MXFP8), and optional MTP head (`mtp_load`).
 pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, mtp_load: MtpLoad) !Weights {
     if (@import("cuda_tfq3.zig").isTfq3(gpa, io, dir)) return @import("cuda_tfq3.zig").loadWeights(gpa, io, d, stream, tools, dir, c, share, layers, mtp_load);
-    if (c.exl3_mul1 and share.world != 1) return error.Mul1NeedsSingleRank;
+    if (c.exl3_mul1 and !c.dsa and share.world != 1) return error.Mul1NeedsSingleRank; // KDA's fused qkv is not cut
     if (c.exl3_mul1 and (mtp_load == .draft_only or (mtp_load == .full and c.mtp > 0))) return error.Mul1MtpNotLoaded;
     var w: Weights = .{ .gpa = gpa, .config = c, .share = share };
     errdefer w.deinit();
@@ -510,7 +511,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: c
     if (c.exl3_mul1) {
         L.ck = &head_ck;
         L.prefix = "";
-        w.head = .{ .exl3 = try mul1.single(&L, "lm_head", .{}, c.hidden, c.vocab) };
+        w.head = .{ .exl3 = try mul1.cut(&L, "lm_head", .{}, c.hidden, c.vocab, .{ .lo = 0, .hi = c.hidden }, share.vocab) };
         L.ck = &ck;
         L.prefix = prefix;
     } else w.head = try formats.cut(&L, &head_ck, &.{"lm_head"}, &.{vocab}, &.{ .bf16, .mxfp8 }, "head", .{});

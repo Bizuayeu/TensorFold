@@ -122,6 +122,32 @@ test "GLM EXL3: mul1 composed prompt and decode calls preserve all rows without 
     try t.expectError(error.ShapeMismatch, projection.matmul(set, s, .{ .exl3_pair = pair }, 0, 4096, 0, 0, 1, 2047, 4096, false));
 }
 
+test "GLM-5.4 pack: kv_a runs its 640 stored outputs and writes 576; another padding is refused" {
+    var d = driver();
+    const s: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(0x51) };
+    Record.stream = s.handle;
+    var r = runtime(&d);
+    defer r.deinit();
+    const pair = [_]cuda.exl3.Weight{ weight(6144, 2048, 8), weight(6144, 640, 8) };
+    for (pair) |w| try r.reserve(s, w);
+    const set: glue.Set = .{ .glue = undefined, .mul1 = &r };
+    for ([_]usize{ 1, 129 }) |rows| {
+        Record.copies = 0;
+        Record.elements = 0;
+        try projection.matmul(set, s, .{ .exl3_pair = pair }, 0x1000, 6144, 0x2000, 0, rows, 2624, 6144, false);
+        const chunks = std.math.divCeil(usize, rows, 128) catch unreachable;
+        try t.expectEqual(rows * 2688, Record.elements);
+        try t.expectEqual(2 * chunks, Record.copies);
+        const last = Record.copied[Record.copies - 1];
+        try t.expectEqual(@as(usize, 576 * 2), last.width);
+        try t.expectEqual(@as(usize, 640 * 2), last.src_pitch);
+        try t.expectEqual(@as(usize, 2624 * 2), last.dst_pitch);
+        try t.expectEqual(@as(u64, 0x2000) + (2048 + (chunks - 1) * 128 * 2624) * 2, last.dst);
+    }
+    for ([_]usize{ 2048, 2560, 2689 }) |n|
+        try t.expectError(error.ShapeMismatch, projection.matmul(set, s, .{ .exl3_pair = pair }, 0, 6144, 0, 0, 1, n, 6144, false));
+}
+
 test "GLM EXL3: mul1 shared side scratch and counters are private and fully released" {
     var d = driver();
     const s: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(0x51) };

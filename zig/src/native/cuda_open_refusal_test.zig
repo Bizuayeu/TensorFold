@@ -53,14 +53,14 @@ test "a family's own --tp reaches it, and an open without --tp reaches its model
     }
 }
 
-test "cuda.open refuses GLM-5.4 by name before any read; the registry does not list it as served" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const o: api.Open = .{ .dir = "/missing-refusal-test-checkpoint", .model_type = "glm_loop" };
-    var problem: []const u8 = "";
-    try std.testing.expect(try cuda.open(arena.allocator(), std.testing.allocator, std.testing.io, o, &problem) == null);
-    try std.testing.expectEqualStrings(@import("core").unserved.why("glm_loop").?, problem);
-    inline for (cuda.registry) |F| try std.testing.expect(!std.mem.eql(u8, F.model_type, "glm_loop"));
+test "the CUDA registry lists GLM-5.4 once, for EXL3 packs, with no separate drafter" {
+    var found: usize = 0;
+    inline for (cuda.registry) |F| if (comptime std.mem.eql(u8, F.model_type, "glm_loop")) {
+        found += 1;
+        try std.testing.expect(!F.takes_drafter and F.formats.len == 1);
+        try std.testing.expectEqualStrings("exl3", F.formats[0]);
+    };
+    try std.testing.expectEqual(@as(usize, 1), found);
 }
 
 test "Inkling 2 Mini: --kv-cache fp8 is refused by its own reason before any read; without it nothing changes" {

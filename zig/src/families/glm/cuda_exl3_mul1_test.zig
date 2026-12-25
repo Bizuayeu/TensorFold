@@ -53,7 +53,7 @@ fn decode(a: std.mem.Allocator, k2: u32, words: []const u8, suh: []const u8, svh
     return out;
 }
 
-test "GLM EXL3: mul1 experts at 2, 3 and 5 bits upload what core's float64 decoder reads as the stored rank cut, bit for bit" {
+test "GLM EXL3: mul1 experts at 2, 2.5, 3 and 5 bits upload what core's float64 decoder reads as the stored rank cut, bit for bit" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -61,7 +61,7 @@ test "GLM EXL3: mul1 experts at 2, 3 and 5 bits upload what core's float64 decod
     const dims = 256;
     const inter = 256;
     const i = 7;
-    for ([_]u32{ 4, 6, 10 }, 0..) |k2, seed| {
+    for ([_]u32{ 4, 6, 10, 5 }, 0..) |k2, seed| {
         var m = Mock.init(testing.allocator);
         defer m.deinit();
         var prng = std.Random.DefaultPrng.init(0x6d756c31 + seed);

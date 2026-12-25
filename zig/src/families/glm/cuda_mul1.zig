@@ -50,9 +50,14 @@ pub const Runtime = struct {
 
     /// Strided bf16 inputs and bf16/fp32 outputs, with each row retaining the shared linear's shape-fixed plan.
     pub fn run(r: *const Runtime, stream: cuda.Stream, w: cuda.exl3.Weight, x: u64, ldx: usize, out: u64, ldy: usize, rows: usize, wide: bool, prompt: bool) !void {
+        return r.runFirst(stream, w, x, ldx, out, ldy, rows, wide, prompt, w.n);
+    }
+
+    /// `run` that writes each row's first `cols` outputs: a projection stored padded to whole 128-blocks.
+    pub fn runFirst(r: *const Runtime, stream: cuda.Stream, w: cuda.exl3.Weight, x: u64, ldx: usize, out: u64, ldy: usize, rows: usize, wide: bool, prompt: bool, cols: usize) !void {
         _ = prompt; // Dense.prompt and Dense.decode both use the same 128-row linear calls.
         if (r.dense.xh == null or r.dense.counters == null) return error.Exl3Scratch;
-        if (ldx < w.k or ldy < w.n) return error.RowStride;
+        if (ldx < w.k or cols == 0 or cols > w.n or ldy < cols) return error.RowStride;
         const input = r.input orelse return error.Exl3Scratch;
         const output = r.output orelse return error.Exl3Scratch;
         if (input.len < 128 * @as(usize, w.k) * 2 or output.len < 128 * @as(usize, w.n) * 4)
@@ -69,9 +74,10 @@ pub const Runtime = struct {
             const contiguous_in = if (ldx == w.k) src else input.ptr;
             if (ldx != w.k) try copy(stream, input.ptr, w.k * 2, src, ldx * 2, w.k * 2, count);
             const dest = out + start * ldy * elem;
-            const contiguous = if (ldy == w.n) dest else output.ptr;
+            const whole = cols == w.n and ldy == w.n;
+            const contiguous = if (whole) dest else output.ptr;
             try r.dense.lin.matmul(stream, w, contiguous_in, .bf16, count, contiguous, if (wide) .f32 else .bf16, r.dense.xh.?.ptr, if (r.dense.z) |b| b.ptr else 0, r.dense.counters.?.ptr);
-            if (ldy != w.n) try copy(stream, dest, ldy * elem, output.ptr, w.n * elem, w.n * elem, count);
+            if (!whole) try copy(stream, dest, ldy * elem, output.ptr, w.n * elem, cols * elem, count);
         }
     }
 };
