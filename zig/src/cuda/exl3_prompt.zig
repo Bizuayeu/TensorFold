@@ -29,11 +29,15 @@ const mixed_built: u32 = 1 << 4 | 1 << 6 | 1 << 8;
 fn builtMixed(mask: u32) bool {
     return mask != 0 and mask & ~mixed_built == 0;
 }
+/// The widths the mul1 prompt kernels are built at, gate and up's with down's: 4 and 4 bits, or 2 and 2.5.
+fn mul1Built(gu: u32, d: u32) bool {
+    return (gu == 8 and d == 8) or (gu == 4 and d == 5);
+}
 pub fn eligible(l: ex.Layer) bool {
     const w = widths(l);
     const gu = built(w.gu) or builtMixed(l.mixed_gu);
     const d = built(w.d) or builtMixed(l.mixed_d);
-    const cb_ok = (l.codebook == .mcg and gu and d) or (l.codebook == .mul1 and w.gu == 8 and w.d == 8);
+    const cb_ok = (l.codebook == .mcg and gu and d) or (l.codebook == .mul1 and mul1Built(w.gu, w.d));
     return cb_ok and l.gu_stride == 0 and l.dims > 0 and l.width > 0 and l.dims % 256 == 0 and l.width % 128 == 0 and (l.act_mode == 0 or l.act_mode == 1);
 }
 fn mul(a: usize, b: usize) !usize {
@@ -79,6 +83,8 @@ pub const Kernels = struct {
     down: Function, // 4-bit mcg down
     gateup_mul1: ?Function = null, // 4-bit mul1 gate and up
     down_mul1: ?Function = null, // 4-bit mul1 down
+    gateup_mul1_k4: ?Function = null, // 2-bit mul1 gate and up
+    down_mul1_k5: ?Function = null, // 2.5-bit mul1 down
     gateup_k6: Function, // 3-bit gate and up, gateup's arguments
     down_k6: Function, // 3-bit down, down's arguments
     gateup_m: [3]Function, // mixed widths at 2, 3 and 4 bits: gateup's arguments, then the per-expert widths
@@ -91,6 +97,8 @@ pub const Kernels = struct {
             .down = try mod.function("tf_exl3_prompt_down"),
             .gateup_mul1 = try mod.function("tf_exl3_prompt_gu_mul1"),
             .down_mul1 = try mod.function("tf_exl3_prompt_down_mul1"),
+            .gateup_mul1_k4 = try mod.function("tf_exl3_prompt_gu_mul1_k4"),
+            .down_mul1_k5 = try mod.function("tf_exl3_prompt_down_mul1_k5"),
             .gateup_k6 = try mod.function("tf_exl3_prompt_gu_k6"),
             .down_k6 = try mod.function("tf_exl3_prompt_down_k6"),
             .gateup_m = .{ try mod.function("tf_exl3_prompt_gu_m4"), try mod.function("tf_exl3_prompt_gu_m6"), try mod.function("tf_exl3_prompt_gu_m8") },
@@ -122,7 +130,7 @@ pub const Kernels = struct {
         const items = grouped.maxItems(pairs, count, row_tile);
         const gu = .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id };
         if (l.codebook == .mul1) {
-            try go(k.gateup_mul1.?, s, .{ l.width / 128, items, 1 }, 256, gu);
+            try go(if (w.gu == 4) k.gateup_mul1_k4.? else k.gateup_mul1.?, s, .{ l.width / 128, items, 1 }, 256, gu);
         } else if (built(w.gu)) {
             try go(if (w.gu == 6) k.gateup_k6 else k.gateup, s, .{ l.width / 128, items, 1 }, 256, gu);
         } else for (k.gateup_m, mixed_widths) |f, k2| { // a launch a width the layer has
@@ -130,7 +138,7 @@ pub const Kernels = struct {
         }
         const dn = .{ sc.xd, l.down, p.items, p.counts, p.members, l.svh_d, y, i(l.width), i(l.dims), skip_id };
         if (l.codebook == .mul1) {
-            try go(k.down_mul1.?, s, .{ l.dims / 256, items, 1 }, 256, dn);
+            try go(if (w.d == 5) k.down_mul1_k5.? else k.down_mul1.?, s, .{ l.dims / 256, items, 1 }, 256, dn);
         } else if (built(w.d)) {
             try go(if (w.d == 6) k.down_k6 else k.down, s, .{ l.dims / 256, items, 1 }, 256, dn);
         } else for (k.down_m, mixed_widths) |f, k2| {
@@ -173,7 +181,7 @@ test "mixed widths: 2, 3 and 4 bits an expert take a launch a width; a 5-bit exp
     try std.testing.expect(eligible(l)); // mixed gate and up, one verified down width
 }
 
-test "mul1 prompt eligibility admits uniform 4-bit layers and rejects other widths, mixed masks and 3inst" {
+test "mul1 prompt eligibility admits uniform 4-bit and 2/2.5-bit layers and rejects other widths, mixed masks and 3inst" {
     var l: ex.Layer = .{ .gate = 0, .up = 0, .down = 0, .gate_k2 = 0, .up_k2 = 0, .down_k2 = 0, .suh_g = 0, .suh_u = 0, .svh_g = 0, .svh_u = 0, .suh_d = 0, .svh_d = 0, .experts = 9, .dims = 512, .width = 256, .codebook = .mul1, .uniform_k2 = 8 };
     try std.testing.expect(eligible(l));
     l.act_mode = 1;
@@ -188,6 +196,11 @@ test "mul1 prompt eligibility admits uniform 4-bit layers and rejects other widt
     l.uniform_k2_d = 8;
     try std.testing.expect(eligible(l));
     l.uniform_k2_d = 6;
+    try std.testing.expect(!eligible(l));
+    l.uniform_k2_gu = 4; // GLM-5.4's pack: 2-bit gate and up, 2.5-bit down
+    l.uniform_k2_d = 5;
+    try std.testing.expect(eligible(l));
+    l.uniform_k2_d = 8;
     try std.testing.expect(!eligible(l));
     l.uniform_k2_gu = 0;
     l.uniform_k2_d = 0;
