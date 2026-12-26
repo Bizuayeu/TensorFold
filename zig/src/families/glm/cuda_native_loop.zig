@@ -49,21 +49,14 @@ pub const share_salted = native.share_salted;
 pub const snap_drop = native.snap_drop;
 pub const startup_phase = native.startup_phase;
 
-/// Defaults that carry a second key set; a value the operator set stands, and the loop refuses it by name.
-const defaults = [_][2][:0]const u8{ .{ "TF_KV_PAGES", "off" }, .{ "TF_GLM_PROMPT_PAIR", "0" } };
-/// Passes over several streams, which have one stream's second keys: off, and refused here, not in a request.
-const together = [_][:0]const u8{ "TF_GLM_SHARED", "TF_GLM_MULTI_FILL", "TF_GLM_PROMPT_MANY" };
+/// Defaults that carry a second key set; a pass over several streams runs only where the operator asks for it.
+const defaults = [_][2][:0]const u8{ .{ "TF_KV_PAGES", "off" }, .{ "TF_GLM_PROMPT_PAIR", "0" }, .{ "TF_GLM_SHARED", "0" }, .{ "TF_GLM_MULTI_FILL", "0" } };
 
-/// The environment a loop opens with, a blank value as an unset one; the setting it must refuse, if any.
-fn settle() !?[]const u8 {
+/// The environment a loop opens with: a blank value is an unset one.
+fn settle() void {
     for (defaults) |d| if (blank(d[0])) {
         _ = env.setenv(d[0], d[1], 1);
     };
-    for (together) |name| {
-        if (blank(name)) _ = env.setenv(name, "0", 1);
-        if (try sys.environment.value(bool, name, ranks.environment(name), false)) return name;
-    }
-    return null;
 }
 
 fn blank(name: [:0]const u8) bool {
@@ -73,7 +66,7 @@ fn blank(name: [:0]const u8) bool {
 /// The loop's own refusals in words, and the family's.
 pub fn explain(ptr: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
-        error.LoopSetting => "GLM-5.4 runs each stream alone on BF16 KV rows: unset --kv-cache, TF_KV_PAGES and every TF_GLM_* setting for pages, pairs, solo chunks, graphs, shared rounds, batched prompts or packed weights",
+        error.LoopSetting => "GLM-5.4 keeps whole BF16 KV rows and runs a prompt chunk at a time: unset --kv-cache, TF_KV_PAGES and every TF_GLM_* setting for pages, pairs, solo chunks, graphs or packed weights",
         error.LoopCutShort => "TF_GLM_LAYERS cuts GLM-5.4 after its loop: give all its layers, or a number up to the loop's end",
         else => native.explain(ptr, err),
     };
@@ -81,15 +74,12 @@ pub fn explain(ptr: ?*anyopaque, err: anyerror) ?[]const u8 {
 
 /// Every rank's open: a window a stream, and prompts one at a time.
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
-    if (try settle()) |name| {
-        std.log.err("{s}: GLM-5.4 runs no pass over several streams yet: unset it", .{name});
-        return error.LoopSetting;
-    }
+    settle();
     return native.open(gpa, io, ctx, dir, kernels, o);
 }
 
-test "GLM-5.4 config: a pass over several streams is refused at open by its setting; unset and blank are off" {
-    const names = [_][:0]const u8{ "TF_KV_PAGES", "TF_GLM_PROMPT_PAIR", "TF_GLM_SHARED", "TF_GLM_MULTI_FILL", "TF_GLM_PROMPT_MANY" };
+test "GLM-5.4 config: passes over several streams are off unless the operator asks; blank is unset" {
+    const names = [_][:0]const u8{ "TF_KV_PAGES", "TF_GLM_PROMPT_PAIR", "TF_GLM_SHARED", "TF_GLM_MULTI_FILL" };
     const gpa = std.testing.allocator;
     var had: [names.len]?[:0]u8 = @splat(null);
     defer for (names, had) |name, v| if (v) |x| {
@@ -103,13 +93,13 @@ test "GLM-5.4 config: a pass over several streams is refused at open by its sett
     };
     for ([_]?[:0]const u8{ null, " ", "0" }) |v| {
         for (names) |name| _ = if (v) |x| env.setenv(name, x, 1) else env.unsetenv(name);
-        try std.testing.expectEqual(null, try settle());
+        settle();
         for (names[2..]) |name| try std.testing.expectEqualStrings("0", sys.getenv(name).?);
     }
     for (names[2..]) |name| {
         _ = env.setenv(name, "1", 1);
-        try std.testing.expectEqualStrings(name, (try settle()).?);
-        _ = env.setenv(name, "0", 1);
+        settle();
+        try std.testing.expectEqualStrings("1", sys.getenv(name).?);
     }
     try std.testing.expect(explain(null, error.LoopSetting) != null and explain(null, error.RankMismatch) != null);
 }
