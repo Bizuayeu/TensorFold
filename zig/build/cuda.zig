@@ -179,6 +179,8 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
     while (kolibri_imports.next()) |e| kolibri_ids.addImport(e.key_ptr.*, e.value_ptr.*);
     b.step("test-kolibri-ids-host", "Kolibri-1 layer tests refuse a short IDs fixture and stray token IDs, no GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = kolibri_ids })).step);
     @import("dsv41_sampling_contract.zig").host(b, target, optimize, runner);
+    runner.addCSourceFile(.{ .file = b.path("zig/tests/cuda/kv_fp4_host.cpp"), .flags = &.{ "-std=c++20", "-O2", "-ffp-contract=off" } }); // glm-kv4-rows' host side
+    runner.addIncludePath(b.path("zig/kernels/cuda"));
     const runner_exe = b.addExecutable(.{ .name = "tf-cuda-test", .root_module = runner });
     @import("fp8_mma_exact.zig").target(b, runner_exe, nvcc, version, sms);
     @import("qwen_prompt_stages2.zig").consumers(b, runner);

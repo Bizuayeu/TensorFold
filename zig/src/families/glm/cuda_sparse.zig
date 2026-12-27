@@ -14,6 +14,15 @@ pub const select_list = 1024;
 pub const score_loop_from = 64;
 pub const score_loop = 32;
 pub const select_rows = 512;
+/// The most bytes full GLM's table of scores takes where fewer rows a launch can hold it to that.
+const table_bytes = 256 << 20;
+
+/// Rows a prompt chunk's select takes at once: select_rows, or over many `keys` what fits table_bytes, 64 at least.
+pub fn selectRows(keys: usize, pool_: usize) usize {
+    var n: usize = select_rows;
+    while (pool_ == 1 and n > 64 and n * keys * 4 > table_bytes) n /= 2;
+    return n;
+}
 /// A row's token list: the 512 pools' tokens, then the incomplete pool's up to 3.
 pub const width = topk_pools * pool + pool - 1;
 
@@ -101,6 +110,7 @@ pub fn indexUpdate(set: glue.Set, stream: cuda.Stream, k_raw: u64, k_stride: usi
     var a: cuda.Args = .{};
     inline for (.{ k_raw, @as(i64, @intCast(k_stride)), gate, ln_w, ln_b, ik, ig, pos, @as(f32, 1e-6), @as(c_int, @intCast(g.rope)), g.inv }) |v| a.add(v);
     try cuda_pdl.launch(set.glue.index_write, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 32 } }, stream, &a);
+    if (t.kv4 or set.kv4_round) return (set.kv4 orelse return error.NoKv4Kernels).writeKeys(stream, ik, pk, pos, t.pt, t.ps, rows, !t.kv4);
     var b: cuda.Args = .{};
     inline for (.{ ik, ig, ape, pk, pos, @as(i64, @intCast(rows)), t.pt, @as(i64, @intCast(t.ps)), @as(c_int, @intCast(g.pool)) }) |v| b.add(v);
     try cuda_pdl.launch(set.glue.pool_keys, .{ .grid = .{ .x = @intCast(rows / g.pool + 2) }, .block = .{ .x = 32 } }, stream, &b);
@@ -126,6 +136,8 @@ pub fn headScale(heads: usize) f32 {
 /// The scratch of one selectTokens: scores fp32 [min(rows, 512)][np], and with np past select_list the list rows.
 pub const Scratch = struct {
     scores: u64,
+    /// The bytes at `scores` where they hold fewer rows than selectRows gives; 0: they do not.
+    score_bytes: usize = 0,
     ls: u64,
     li: u64,
     pools: u64,
@@ -151,11 +163,18 @@ pub fn selectTokens(set: glue.Set, ops: cuda.Module, stream: cuda.Stream, qi: u6
 }
 
 /// With `split`, this rank picks for its block of rows only and gathers the rest; `lt`: the latent rows' table.
-pub fn selectTokensProfile(set: glue.Set, ops: cuda.Module, stream: cuda.Stream, qi: u64, wts: u64, w_stride: usize, pk: u64, t: latent.Table, lt: latent.Table, pos: u64, host_pos: usize, rows: usize, heads: usize, d: usize, g: Geometry, np_max_cap: usize, s: Scratch, tokens: u64, counts: u64, split: ?Split, profile: ?*@import("cuda_prof.zig").Prof) !void {
+pub fn selectTokensProfile(set: glue.Set, ops: cuda.Module, stream: cuda.Stream, qi: u64, wts: u64, w_stride: usize, pk: u64, t: latent.Table, lt: latent.Table, pos: u64, host_pos: usize, rows: usize, heads: usize, d: usize, geom: Geometry, np_max_cap: usize, s: Scratch, tokens: u64, counts: u64, split: ?Split, profile: ?*@import("cuda_prof.zig").Prof) !void {
     const prof = @import("cuda_prof.zig");
-    try g.check();
+    try geom.check();
+    var g = geom;
+    const kv4 = if (t.kv4 or set.kv4_round) set.kv4 orelse return error.NoKv4Kernels else null;
+    if (kv4) |k| { // the stored keys are turned: so are the queries, once, their rope with them
+        try k.turnQueries(stream, qi, pos, rows, heads, g.rope, g.inv);
+        g.rope = 0;
+        g.inv = 0;
+    }
     const np_max = poolBucket(host_pos, rows, np_max_cap, g);
-    const b = @min(rows, select_rows);
+    const b = @min(@min(rows, selectRows(np_max_cap, g.pool)), if (s.score_bytes == 0) rows else @max(1, s.score_bytes / (np_max * 4)));
     const loop: usize = if (rows >= score_loop_from) score_loop else 1;
     const add = try ops.function("tf_glm_add_i32");
     const per = if (split) |x| cdiv(rows, x.world) else rows;
@@ -199,23 +218,10 @@ pub fn selectTokensProfile(set: glue.Set, ops: cuda.Module, stream: cuda.Stream,
         var sa: cuda.Args = .{};
         inline for (.{ qi + a * heads * d * 2, wts + a * w_stride * 2, @as(i64, @intCast(w_stride)), pk, out_s, at_s, @as(i64, @intCast(np_max)), @as(i64, @intCast(nb_s)), scale, headScale(heads), @as(i64, @intCast(heads)), @as(c_int, @intCast(loop)), pt_s, @as(i64, @intCast(t.ps)), @as(c_int, @intCast(g.pool)), @as(c_int, @intCast(g.rope)), g.inv }) |v| sa.add(v);
         var stamp = prof.span(profile, stream, .index_score);
-        if (nb_s == 0) {} else if (quick) |k| try k.scores(stream, qi + a * heads * d * 2, wts + a * w_stride * 2, w_stride, pk, s.scores, at, n, np_max, nb, scale, headScale(heads), heads, t.pt, t.ps, g) else if (dec) |k| try k.scoresTiles(stream, qi + a * heads * d * 2, wts + a * w_stride * 2, w_stride, pk, out_s, at_s, n, np_max, nb_s, scale, headScale(heads), heads, pt_s, t.ps, index_mod.decodeLoop(n, nb_s), g) else try cuda_pdl.launch(set.glue.scores, .{ .grid = .{ .x = @intCast(n), .y = @intCast(cdiv(nb_s, loop)) }, .block = .{ .x = 128 } }, stream, &sa);
+        if (nb_s == 0) {} else if (t.kv4) try kv4.?.scores(stream, qi + a * heads * d * 2, wts + a * w_stride * 2, w_stride, pk, out_s, at_s, n, np_max, nb_s, scale, headScale(heads), heads, pt_s, t.ps, if (quick != null) index_mod.score_tiles else @max(index_mod.decodeLoop(n, nb_s), @min(4, nb_s / 48))) else if (quick) |k| try k.scores(stream, qi + a * heads * d * 2, wts + a * w_stride * 2, w_stride, pk, s.scores, at, n, np_max, nb, scale, headScale(heads), heads, t.pt, t.ps, g) else if (dec) |k| try k.scoresTiles(stream, qi + a * heads * d * 2, wts + a * w_stride * 2, w_stride, pk, out_s, at_s, n, np_max, nb_s, scale, headScale(heads), heads, pt_s, t.ps, index_mod.decodeLoop(n, nb_s), g) else try cuda_pdl.launch(set.glue.scores, .{ .grid = .{ .x = @intCast(n), .y = @intCast(cdiv(nb_s, loop)) }, .block = .{ .x = 128 } }, stream, &sa);
         stamp.end();
         stamp = prof.span(profile, stream, .index_select);
-        if (quick) |k| if (k.select) {
-            try k.pools(stream, s.scores, s.pools + a * g.topk * 8, at, n, np_max, 0, g);
-            stamp.end();
-            continue;
-        };
-        const wide = wideSelect(n, np_max);
-        if (wide and set.dsel and n <= s.bits_rows) {
-            try decodeSelect(set, stream, sc, s.pools + a * g.topk * 8, np_max, at, host_pos + a, n, s.ls, 0, g);
-            stamp.end();
-            continue;
-        }
-        var sel: cuda.Args = .{};
-        inline for (.{ sc, s.pools + a * g.topk * 8, @as(i64, @intCast(np_max)), at, @as(c_int, @intCast(g.topk)), @as(c_int, @intCast(g.pool)) }) |v| sel.add(v);
-        try cuda_pdl.launch(if (wide) set.glue.select_rows_wide else set.glue.select_rows, .{ .grid = .{ .x = @intCast(n) }, .block = .{ .x = if (wide) 1024 else 128 } }, stream, &sel);
+        try best(set, stream, quick, sc, s.pools + a * g.topk * 8, np_max, at, host_pos + a, n, s, g);
         stamp.end();
     }
     const stamp = prof.span(profile, stream, .index_select);
@@ -226,9 +232,24 @@ pub fn selectTokensProfile(set: glue.Set, ops: cuda.Module, stream: cuda.Stream,
         defer gather_stamp.end();
         try x.lib.check(x.lib.api.ncclAllGather(s.pools + x.rank * bytes, s.pools, bytes, .u8, x.comm, stream.handle), "ncclAllGather");
     }
+    try tokenLists(ops, stream, s.pools, pos, lt, rows, g, tokens, counts);
+}
+
+/// The g.topk best pools of each row's scores [rows][np] at `at` into pools [rows][g.topk], ascending, by any kernel.
+pub fn best(set: glue.Set, stream: cuda.Stream, quick: ?*const index_mod.Kernels, scores: u64, pools: u64, np: usize, at: u64, host_pos: usize, rows: usize, s: Scratch, g: Geometry) !void {
+    if (quick) |k| if (k.select) return k.pools(stream, scores, pools, at, rows, np, 0, g);
+    const wide = wideSelect(rows, np);
+    if (wide and set.dsel and rows <= s.bits_rows) return decodeSelect(set, stream, scores, pools, np, at, host_pos, rows, s.ls, 0, g);
+    var a: cuda.Args = .{};
+    inline for (.{ scores, pools, @as(i64, @intCast(np)), at, @as(c_int, @intCast(g.topk)), @as(c_int, @intCast(g.pool)) }) |v| a.add(v);
+    try cuda_pdl.launch(if (wide) set.glue.select_rows_wide else set.glue.select_rows, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = if (wide) 1024 else 128 } }, stream, &a);
+}
+
+/// Each row's token list from its picked pools, and how many (0: dense); `lt`: the latent rows' table.
+pub fn tokenLists(ops: cuda.Module, stream: cuda.Stream, pools: u64, pos: u64, lt: latent.Table, rows: usize, g: Geometry, tokens: u64, counts: u64) !void {
     const assemble = try ops.function("tf_glm_dsa_tokens");
     var args: cuda.Args = .{};
-    args.add(s.pools);
+    args.add(pools);
     args.add(pos);
     args.add(@as(c_int, @intCast(g.topk)));
     args.add(tokens);
@@ -238,6 +259,11 @@ pub fn selectTokensProfile(set: glue.Set, ops: cuda.Module, stream: cuda.Stream,
     args.add(@as(i64, @intCast(lt.page_rows)));
     args.add(@as(c_int, @intCast(g.pool)));
     try cuda_pdl.launch(assemble, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &args);
+}
+
+test "GLM index: full GLM's select takes fewer rows at once where its table of scores would pass 256 MiB" {
+    for ([_][2]usize{ .{ 1 << 17, 512 }, .{ (1 << 17) + 1, 256 }, .{ 1 << 18, 256 }, .{ 1 << 20, 64 }, .{ 1 << 22, 64 } }) |c| try std.testing.expectEqual(c[1], selectRows(c[0], 1));
+    try std.testing.expectEqual(@as(usize, 512), selectRows(1 << 20, 4)); // GLM-5.3-Flash's pools as they were
 }
 
 test "sparse.py's sizing rules" {

@@ -220,6 +220,9 @@ pub const kernels = [_]Kernel{
     .{ .name = "glm_ops", .flags = &.{"-O3"} }, // ours: GLM's integer work the Python family did in torch (the DSA token lists)
     .{ .name = "glm_index", .flags = &.{"-O3"}, .min_sm = 80 }, // a prompt chunk's DSA scores and top-512 pools
     .{ .name = "glm_loop_mla", .flags = glue, .min_sm = 80 }, // GLM-5.4 looped layers: dual-bank MLA, IEEE ops
+    .{ .name = "glm_kv4", .flags = &.{"-O3"}, .min_sm = 80 }, // GLM's 4-bit latent cache rows and the roped chunk tiles over them
+    .{ .name = "glm_kvt", .flags = &.{ "-O3", "--fmad=false" }, .min_sm = 80 }, // latent cache rows as TFQ v6 turbo tiles
+    .{ .name = "glm_kv_ranks", .flags = &.{"-O3"}, .min_sm = 80 }, // one sequence's latent rows over the ranks
     .{ .name = "hy4_indexpool", .src = "hy4_flash/indexpool", .flags = &.{ "-O3", "--fmad=false" } },
     .{ .name = "hy4_engram", .src = "hy4_flash/engram", .flags = &.{ "-O3", "--fmad=false" } },
     .{ .name = "hy4_engram_fp8", .src = "hy4_flash/engram_fp8", .flags = &.{ "-O3", "--fmad=false" } },

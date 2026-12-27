@@ -29,6 +29,8 @@ pub const solo_rows = index_ring;
 
 const b16Shapes = @import("cuda_state_shapes.zig").b16Shapes;
 const loop_mod = @import("cuda_loop.zig");
+const kv_ranks = @import("cuda_kv_ranks.zig");
+const key_ranks = @import("cuda_key_ranks.zig");
 const Arena = @import("cuda_state_arena.zig").Arena;
 const arena = @import("cuda_state_arena.zig").arena;
 /// Rows a KV page holds: one dense latent chunk (latent.chunk), and the keys of its 128 pools.
@@ -80,6 +82,7 @@ pub fn pageBytesOf(w: *const weights.Weights, kv8: bool, head: bool) u64 {
 fn onPages(x: *dsa_block.Caches, s: Shape, p: Paged, table: u64, ltable: u64, j: usize) void {
     x.lc = p.kv + if (p.split) j * s.latentBytes() else s.cacheAt(j);
     x.ls = if (s.kv8) x.lc + page_rows * s.row else 0;
+    x.kv4 = s.kv4;
     x.pk = if (!s.pooled(j)) 0 else if (p.pk != 0) p.pk + s.pooledBefore(j) * s.pkBytes() else x.lc + s.latentBytes();
     x.pks = p.pk_page;
     x.pt = if (ltable != 0) ltable else table;
@@ -102,12 +105,13 @@ fn stateSizes(gpa: std.mem.Allocator, w: *const weights.Weights, capacity: usize
     errdefer sizes.deinit(gpa);
     try sizes.appendSlice(gpa, &.{ 4, nk * 3 * 3 * n * 2, 2 * nk * s.kda.len() * kda.dk * kda.dv * 4, nk * window_rows * kw * 2 });
     try sizes.appendSlice(gpa, &.{ nk * window_rows * n * 4, nk * window_rows * n * 2, nk * window_rows * n * 4, nk * window_rows * s.kda.len() * 4 });
-    const lc_bytes = try latent.cacheBytes(capacity, c.latentRow(), kv8);
+    const lc_bytes = if (c.kv4) try std.math.mul(usize, capacity, c.latentRowBytes(false)) else try latent.cacheBytes(capacity, c.latentRow(), kv8);
     const shape = shapeOf(w);
+    const part = if (c.kv_ranks) kv_ranks.localRows(capacity, s.world) * c.latentRowBytes(false) else lc_bytes; // the MTP layer's stay whole
     for (0..nd + 1) |j| { // a shared layer's cache: its latent rows alone
         const keep: usize = @intFromBool(j < nd or head);
         const k: usize = @intFromBool(shape.pooled(j)) * keep;
-        try sizes.appendSlice(gpa, &.{ rows * keep * lc_bytes, k * ring_rows * c.i_dim * 2, k * ring_rows * c.i_dim * 2, k * rows * pk_rows * c.i_dim * 2 });
+        try sizes.appendSlice(gpa, &.{ rows * keep * (if (j < nd) part else lc_bytes), k * ring_rows * c.i_dim * 2, k * ring_rows * c.i_dim * 2, k * rows * (if (j < nd and key_ranks.apart(c)) key_ranks.rows(capacity, s.world) else pk_rows) * c.pooledRowBytes() });
     }
     try sizes.append(gpa, loop_mod.Keys.bytes(c)); // GLM-5.4's second keys, apart from the words after them that a kept state copies whole
     try sizes.appendSlice(gpa, &.{ 4, c.hidden * 2 }); // MTP position and sequence-owned first-draft row
@@ -183,6 +187,7 @@ pub const Buffers = struct {
     mx: u64, // bf16 [rows][dims]: its stream
     part: u64, // fp32 [rows][dims]: this rank's partial rows a split exchange sends from
     loop: ?loop_mod.Scratch = null, // GLM-5.4: the first cycle's picks and each cycle's input
+    kv_ranks: ?kv_ranks.Room = null, // TF_GLM_KV_RANKS: the window's stored rows and the bank they are gathered into
 
     pub fn init(d: *const cuda.Driver, w: *const weights.Weights, rows: usize, prefill: bool, capacity: usize, mla_ovn: glue.Mla) !Buffers {
         return make(d, w, rows, prefill, capacity, rows, prefill, null, false, mla_ovn);
@@ -237,6 +242,7 @@ pub const Buffers = struct {
         const partial_rows = partialRows(row, width, rows, prefill, seg, capacity, mla_ovn.fuse_rows);
         const np_max = capacity / c.kpool;
         const sel = selectLs(rows, prefill, seg, np_max);
+        const score_bytes = if (prefill and key_ranks.apart(c)) key_ranks.scoreBytes(seg, capacity, s.world) else @min(seg, sparse.selectRows(np_max, c.kpool)) * np_max * 4;
         var mm: usize = 4;
         // windows under rows_from rows keep their K slices apart (a prompt's tail chunk on the prefill buffers too)
         for (b16Shapes(w)) |sh_| mm = @max(mm, b16.partBytes(@min(rows, b16.rows_from - 1), sh_[0], sh_[1]));
@@ -260,7 +266,7 @@ pub const Buffers = struct {
             rows * c.i_heads * c.i_dim * 2,   partial_rows * HL * lw * 4, partial_rows * HL * 4,
             partial_rows * HL * 4,
             4, // dummy
-            @min(seg, sparse.select_rows) * np_max * 4,
+            score_bytes,
             sel.bytes, // ls: the list rows, and on a decode's buffers its select's bit words
             rows * sparse.select_list * 4,
             (if (prefill) rows + s.world else rows) * (c.i_topk / c.kpool) * 8, // pools; a split's equal blocks end at most world - 1 rows past them
@@ -325,7 +331,7 @@ pub const Buffers = struct {
                 .qi = p[30],
                 .partials = .{ .po = p[31], .pm = p[32], .pl = p[33] },
                 .dummy = p[34],
-                .select = .{ .scores = p[35], .ls = p[36], .li = p[37], .pools = p[38], .at = p[39], .bits_rows = sel.bits_rows },
+                .select = .{ .scores = p[35], .score_bytes = score_bytes, .ls = p[36], .li = p[37], .pools = p[38], .at = p[39], .bits_rows = sel.bits_rows },
                 .tokens = p[40],
                 .counts = p[41],
                 .mm_part = p[42],
@@ -363,9 +369,12 @@ pub const Buffers = struct {
         }
         errdefer out.arena.buf.free();
         out.loop = try loop_mod.Scratch.init(d, c, rows);
+        errdefer if (out.loop) |*x| x.buf.free();
+        out.kv_ranks = try kv_ranks.Room.init(d, c, rows, prefill, capacity, s.world);
         return out;
     }
     pub fn deinit(b: *Buffers) void {
+        if (b.kv_ranks) |*x| x.free();
         if (b.loop) |*x| x.buf.free();
         b.arena.buf.free();
         b.* = undefined;
@@ -460,11 +469,11 @@ pub const State = struct {
         const caches = try gpa.alloc(dsa_block.Caches, nd);
         errdefer gpa.free(caches);
         const shape = shapeOf(w);
-        for (caches, 0..) |*x, j| x.* = .{ .lc = p[8 + 4 * j], .ls = if (kv8) p[8 + 4 * j] + capacity * c.latentRow() else 0, .ik = p[9 + 4 * j], .ig = p[10 + 4 * j], .pk = p[11 + 4 * j], .pk_rows = if (shape.pooled(j)) pk_rows else 0 };
+        for (caches, 0..) |*x, j| x.* = .{ .lc = p[8 + 4 * j], .ls = if (kv8) p[8 + 4 * j] + capacity * c.latentRow() else 0, .ik = p[9 + 4 * j], .ig = p[10 + 4 * j], .pk = p[11 + 4 * j], .pk_rows = if (!shape.pooled(j)) 0 else if (key_ranks.apart(c)) key_ranks.rows(capacity, s.world) else pk_rows, .kv4 = c.kv4 };
         const rings = try gpa.alloc(u64, 2 * (nd + 1));
         for (0..nd + 1) |j| rings[2 * j ..][0..2].* = .{ p[9 + 4 * j], p[10 + 4 * j] };
         const ring_rows = @min(capacity, shapeOf(w).keys);
-        var st: State = .{ .pool = c.kpool, .ring_rows = ring_rows, .ring_row = c.i_dim * 2, .rings = rings, .arena = a, .gpa = gpa, .capacity = capacity, .pos_dev = p[0], .conv = p[1], .rec = p[2], .proj = p[3], .save_k = p[4], .save_v = p[5], .save_g = p[6], .save_b = p[7], .cur = cur, .heads = s.kda.len(), .mtp_caches = .{ .lc = p[8 + 4 * nd], .ls = if (kv8 and head) p[8 + 4 * nd] + capacity * c.latentRow() else 0, .ik = p[9 + 4 * nd], .ig = p[10 + 4 * nd], .pk = p[11 + 4 * nd], .pk_rows = if (head) pk_rows else 0 }, .mtp_pos_dev = p[13 + 4 * nd], .prompt_hidden = p[14 + 4 * nd], .kda_layers = nk, .caches = caches, .conv_c = 3 * n, .rec_layer = s.kda.len() * kda.dk * kda.dv * 4, .proj_layer = window_rows * kw, .proj_row = kw, .kv8 = kv8, .head = head };
+        var st: State = .{ .pool = c.kpool, .ring_rows = ring_rows, .ring_row = c.i_dim * 2, .rings = rings, .arena = a, .gpa = gpa, .capacity = capacity, .pos_dev = p[0], .conv = p[1], .rec = p[2], .proj = p[3], .save_k = p[4], .save_v = p[5], .save_g = p[6], .save_b = p[7], .cur = cur, .heads = s.kda.len(), .mtp_caches = .{ .kv4 = c.kv4, .lc = p[8 + 4 * nd], .ls = if (kv8 and head) p[8 + 4 * nd] + capacity * c.latentRow() else 0, .ik = p[9 + 4 * nd], .ig = p[10 + 4 * nd], .pk = p[11 + 4 * nd], .pk_rows = if (head) pk_rows else 0 }, .mtp_pos_dev = p[13 + 4 * nd], .prompt_hidden = p[14 + 4 * nd], .kda_layers = nk, .caches = caches, .conv_c = 3 * n, .rec_layer = s.kda.len() * kda.dk * kda.dv * 4, .proj_layer = window_rows * kw, .proj_row = kw, .kv8 = kv8, .head = head };
         if (paged) |q| {
             st.table = p[15 + 4 * nd];
             if (q.split) st.ltable = p[16 + 4 * nd];

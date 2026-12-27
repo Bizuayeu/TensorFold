@@ -75,6 +75,15 @@ pub fn paging(text: ?[]const u8, world: usize, kv8: bool) !bool {
 /// TF_GLM_KV_SPLIT's refusals in the server's words (`cuda_native.explain` asks here for the errors it does not name).
 pub fn explain(err: anyerror) ?[]const u8 {
     return switch (err) {
+        error.Kv4NeedsRopedRows => "TF_GLM_KV4 stores full GLM's rows (512 latent and 64 roped values): unset it, and TF_GLM_KV4_ROUND, for other models",
+        error.KvRanksNeedFullGlm => "TF_GLM_KV_RANKS puts full GLM's latent rows (576 values, an index key a row) over its ranks: unset it for other models",
+        error.KvRanksAlone => "TF_GLM_KV_RANKS goes without --kv-cache fp8, TF_KV_PAGES, TF_GLM_KV_SPLIT, TF_GLM_KV_HOST, TF_GLM_GRAPHS and TF_GLM_PROMPT_PAIR=1: unset them",
+        error.KvRanksOneStream => "TF_GLM_KV_RANKS serves one stream at a time for now: --parallel 1",
+        error.KvtNeedsRanks => "TF_GLM_KV4=tfq4.5 stores rows over the ranks: set TF_GLM_KV_RANKS=1 too",
+        error.KvRanksLists, error.KvRanksTooFar => "TF_GLM_KV_RANKS lost track of a window's rows: unset it, and report this",
+        error.KvRanksKeepNoStates => "TF_GLM_KV_RANKS keeps no prompt states yet: serve with --prompt-cache-gib 0",
+        error.TableNotReadable => "TF_GLM_EMBED_FILE reads a bf16 token table straight from its file, on a GPU that shares the host's page tables (GB10): unset it",
+        error.Kv4Alone => "TF_GLM_KV4 goes without TF_GLM_KV4_ROUND, --kv-cache fp8, TF_GLM_KV_HOST and TF_GLM_GRAPHS: unset them",
         error.KvSplitNeedsRanks => "TF_GLM_KV_SPLIT splits rows over ranks: it needs TF_GLM_WORLD 2 or more",
         error.KvSplitNeedsPages => "TF_GLM_KV_SPLIT needs KV pages: unset TF_KV_PAGES or set it to auto or on (fp8 KV keeps windows)",
         error.KvSplitOnHost => "TF_GLM_KV_SPLIT keeps the KV pages on the device: unset TF_GLM_KV_HOST",

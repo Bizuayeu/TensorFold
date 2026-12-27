@@ -137,14 +137,15 @@ pub const Scratch = struct {
     picks: u64, // i32 [indexed looped layers][rows][index_topk]
     picked: u64, // i32 [indexed looped layers][rows]
     input: u64, // bf16 [rows][hidden]
+    own: u64, // i32 [rows]: the second cycle's own keys beside 4-bit rows
     rows: usize,
 
     pub fn init(d: *const cuda.Driver, c: *const cfg.Config, rows: usize) !?Scratch {
         if (!has(c)) return null;
         const n = group(c, c.loop.prelude + c.loop.body - 1) + 1;
         const bytes = n * rows * c.keyWidth() * 4;
-        const buf = try cuda.DeviceBuffer.alloc(d, bytes + n * rows * 4 + rows * c.hidden * 2);
-        return .{ .buf = buf, .picks = buf.ptr, .picked = buf.ptr + bytes, .input = buf.ptr + bytes + n * rows * 4, .rows = rows };
+        const buf = try cuda.DeviceBuffer.alloc(d, bytes + (n + 1) * rows * 4 + rows * c.hidden * 2);
+        return .{ .buf = buf, .picks = buf.ptr, .picked = buf.ptr + bytes, .own = buf.ptr + bytes + n * rows * 4, .input = buf.ptr + bytes + (n + 1) * rows * 4, .rows = rows };
     }
 
     /// `s` with its token lists at looped layer `j`'s own place, where its second cycle finds them.
@@ -157,7 +158,7 @@ pub const Scratch = struct {
 };
 
 /// Looped layer `j`'s place among the looped layers that pick for themselves: its indexed layer's.
-fn group(c: *const cfg.Config, j: u32) usize {
+pub fn group(c: *const cfg.Config, j: u32) usize {
     var n: usize = 0;
     for (c.loop.prelude + 1..j + 1) |i| n += @intFromBool(!c.shared.isSet(i));
     return n;
@@ -238,9 +239,9 @@ fn attend(f: *const fw.Forward, r: fw.Rank, i: u32, R: usize) !void {
     const loop = c.loop;
     const j = loop.layerOf(i);
     const looped = i >= loop.prelude and i < loop.prelude + loop.body * loop.cycles;
-    const k: dsa_block.Kernels = .{ .set = f.set(), .ops = f.m.ops(), .prof = f.prof, .split = f.indexSplit(r), .columns = f.dsaColumns(r) };
+    const k: dsa_block.Kernels = .{ .set = f.set(), .ops = f.m.ops(), .prof = f.prof, .split = f.indexSplit(r), .columns = f.dsaColumns(r), .ranks = try @import("cuda_kv_ranks.zig").of(f, r, j) };
     const a = r.w.layers[j].mixer.mla;
-    if (looped and i >= loop.prelude + loop.body) return second(k, f.stream, a, r, j, R);
+    if (looped and i >= loop.prelude + loop.body) return second(k, f.stream, a, r, j, R, f.m.loop_apart);
     const s = if (looped) r.b.loop.?.lists(c, r.b.dsa, j) else r.b.dsa;
     if (r.segs.len > 0) return shared.attend(f, r, a, j, s, R);
     const nch = @min(latent.chunksFor(r.st.pos + R), r.b.nch);
@@ -265,7 +266,7 @@ fn resolve(f: *const fw.Forward, R: usize) !void {
 }
 
 /// The attention of a looped layer's second cycle up to its out_proj.
-fn second(k: dsa_block.Kernels, stream: cuda.Stream, layer: dsa_block.Layer, r: fw.Rank, j: u32, rows: usize) !void {
+fn second(k: dsa_block.Kernels, stream: cuda.Stream, layer: dsa_block.Layer, r: fw.Rank, j: u32, rows: usize, apart: bool) !void {
     const c = &r.w.config;
     const s = r.b.dsa;
     var l = layer;
@@ -279,13 +280,50 @@ fn second(k: dsa_block.Kernels, stream: cuda.Stream, layer: dsa_block.Layer, r: 
         const keys = &g.st.loop.?;
         const set = try keys.at(j - c.loop.prelude, first);
         const own: dsa_block.Caches = .{ .lc = set -% keys.base * keys.row, .ik = 0, .ig = 0, .pk = 0, .pk_rows = 0 };
-        try dsa_block.writeLatent(k.set, stream, l, own, v, .{}, g.st.pos_dev, g.rows);
+        try writeOwn(k.set, stream, l, own, v, g.st.pos_dev, g.rows);
         try dsa_block.ropeQueries(k.set, stream, l, v, g.rows, g.st.pos_dev);
-        try keyLists(k, stream, r, g, j, v);
+        const lists = try listsOf(r, g, j, v);
+        if (apart) {
+            try attendApart(k, stream, l, .{ .lc = first, .ik = 0, .ig = 0, .pk = 0, .pk_rows = 0, .kv4 = c.kv4 }, own.lc, lists, r.b.loop.?.own, v, g.rows);
+            continue;
+        }
+        try lists.write(k.ops, stream, g.rows);
         try latent.sparseAttentionFormat(k.set, stream, v.qa, first, 0, .{}, v.tokens, v.counts, c.keyWidth() + c.loop.window, v.partials, v.ol, g.rows, l.heads, l.row(), l.scale());
     }
     dsa_block.windowMark(k, stream, .attend);
     try latent.expandV(k.set, stream, s.ol, l.wv, s.vn, rows, l.heads, l.dv, l.lw);
+}
+
+/// The second cycle's latent rows into its own set, which stays bf16: TF_GLM_KV4_ROUND rounds the first cycle's alone.
+pub fn writeOwn(set: glue.Set, stream: cuda.Stream, l: dsa_block.Layer, own: dsa_block.Caches, s: dsa_block.Scratch, pos: u64, rows: usize) !void {
+    var plain = set;
+    plain.kv4_round = false;
+    try dsa_block.writeLatent(plain, stream, l, own, s, .{}, pos, rows);
+}
+
+/// The second cycle over 4-bit or ranks' rows (`first`) and its newest bf16 ones at `own`, chunks of one softmax.
+pub fn attendApart(k: dsa_block.Kernels, stream: cuda.Stream, l: dsa_block.Layer, first: dsa_block.Caches, own: u64, lists: Lists, counts: u64, s: dsa_block.Scratch, rows: usize) !void {
+    const window = lists.window;
+    if (window == 0 or window > 512) return error.BadWindow; // one chunk's keys
+    var stored = lists;
+    stored.window = 0;
+    try stored.write(k.ops, stream, rows);
+    const tokens = lists.tokens + rows * lists.w * 4;
+    try (k.set.kv4 orelse return error.NoKv4Kernels).window(stream, lists.pos, window, tokens, counts, rows);
+    if (k.ranks) |*u| if (u.room.turbo != null)
+        return @import("cuda_kvt_ranks.zig").listed(u, k, stream, l, first.lc, s, lists.tokens, lists.counts, lists.w, rows, lists.pos, false, .{ .lc = own, .tokens = tokens, .counts = counts, .w = window });
+    var named = lists.tokens;
+    if (k.ranks) |*u| {
+        try u.gather(stream, first.lc, lists.tokens, lists.counts, rows, lists.w, false); // the first cycle's lists, marked there
+        named = u.room.mapped;
+    }
+    const nch = latent.chunksFor(lists.w);
+    const hb = latent.headBlockFor(rows, l.row());
+    const at = nch * rows * l.heads * 4;
+    const last: latent.Partials = .{ .po = s.partials.po + at * l.lw, .pm = s.partials.pm + at, .pl = s.partials.pl + at };
+    try latent.chunks(k.set, stream, s.qa, first.lc, 0, .{ .kv4 = first.kv4 }, 0, named, lists.counts, s.partials, rows, l.heads, l.row(), nch, lists.w, l.scale(), hb, true);
+    try latent.chunks(k.set, stream, s.qa, own, 0, .{}, 0, tokens, counts, last, rows, l.heads, l.row(), 1, window, l.scale(), hb, true);
+    try latent.merge(k.set, stream, s.partials, s.ol, lists.counts, rows, l.heads, l.row(), nch + 1, true);
 }
 
 /// Looped layer `j`'s second cycle's key lists for one sequence's rows into `s`'s token lists (tf_glm_loop_tokens).
@@ -415,7 +453,7 @@ test "GLM-5.4 config: each stream of a shared pass reads its own second keys, po
     b.dsa = undefined;
     b.dsa.tokens = 0x100000;
     b.dsa.counts = 0x200000;
-    b.loop = .{ .buf = undefined, .picks = 0x300000, .picked = 0x400000, .input = 0, .rows = 8 };
+    b.loop = .{ .buf = undefined, .picks = 0x300000, .picked = 0x400000, .own = 0, .input = 0, .rows = 8 };
     var st: [2]fw.State = undefined;
     var caches: [2][3]dsa_block.Caches = undefined;
     for (&st, &caches, 0..) |*s, *c, i| {

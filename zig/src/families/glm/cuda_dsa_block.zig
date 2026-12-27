@@ -8,6 +8,7 @@ const glue = @import("cuda_glue.zig");
 const projection = @import("cuda_proj.zig");
 const latent = @import("cuda_latent.zig");
 const sparse = @import("cuda_sparse.zig");
+const key_ranks = @import("cuda_key_ranks.zig");
 const prof = @import("cuda_prof.zig");
 const kv_host = @import("cuda_kv_host.zig");
 const shard = @import("cuda_shard.zig");
@@ -52,10 +53,16 @@ pub const Layer = struct {
     dense_limit: usize, // the largest context whose top-k selection keeps every visible key (Config.keyWidth)
     rope: usize = 0, // qk_rope: roped dims past qk in a q head and past lw in a latent row (none on GLM-5.3-Flash)
     rope_inv: u64 = 0, // their fp32 frequencies [rope / 2] on the device
+    turned: bool = false, // wk and wv read latent rows turned (cuda_kvt.zig), so prepare() turns the window's
 
     /// A latent cache row and an absorbed q row: the latent, then the roped key columns (512 or 576).
     pub fn row(l: Layer) usize {
         return l.lw + l.rope;
+    }
+
+    /// The bytes a latent row of `c` takes on a page: bf16's (E4M3's pages are counted in them too), or a 4-bit row's.
+    fn rowBytes(l: Layer, c: Caches) usize {
+        return if (c.kv4) @import("config.zig").kv4_row_bytes else l.row() * 2;
     }
 
     /// A q head's columns from q_b: qk latent-path dims, then the roped ones.
@@ -81,6 +88,13 @@ pub const Caches = struct {
     ps: u64 = 0, // on pages: bytes from one page to the next
     pks: u64 = 0, // TF_GLM_KV_HOST: the pooled keys' own page stride (their pages on the device); 0: ps
     pkt: u64 = 0, // TF_GLM_KV_SPLIT: the pooled keys' own table (pt is then the latent rows' alone); 0: pt
+    kv4: bool = false, // `lc` and `pk` hold cuda_kv4.zig's rows (the state sets it from Config.kv4)
+
+    /// The latent rows' table as a launch takes it, `rb` bytes a row.
+    fn table(c: Caches, rb: usize) latent.Table {
+        // an E4M3 cache's sparse lists stay positions (read through the table); the others' are page rows
+        return .{ .pt = c.pt, .ps = c.ps, .page_rows = c.ps / rb, .logical = c.ls != 0, .kv4 = c.kv4 };
+    }
 };
 
 /// The block's scratch for up to `rows` rows.
@@ -123,6 +137,7 @@ pub const Kernels = struct {
     prof: ?*prof.Prof = null,
     split: ?sparse.Split = null,
     columns: ?Columns = null,
+    ranks: ?@import("cuda_kv_ranks.zig").Use = null, // TF_GLM_KV_RANKS: this rank's part in this layer's latent rows
 };
 
 /// forward.dsa_block (latent path) of `rows` rows at pos to an fp32 partial; `nch`: 512-key chunks, `part_rows`: block.
@@ -252,6 +267,7 @@ fn prepareMode(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, x: u64,
     const kv_offset: u64 = if (compact) 0 else l.q_lora * 2;
     const kv_stride = if (compact) l.row() else width;
     try glue.rmsnorm(set, stream, s.dp + kv_offset, kv_stride, l.kv_norm, s.lat, l.row(), s.xs_lat, l.eps, rows, l.lw);
+    if (l.turned) try (set.kv4 orelse return error.NoKv4Kernels).turbo.?.turn(stream, s.lat, l.row(), rows);
     stamp.end();
     stamp = prof.span(profile, stream, .projections);
     defer stamp.end();
@@ -300,6 +316,7 @@ pub fn attend(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, 
     const v = from(l, s, r0);
     try writeKeys(k, stream, l, c, v, rows, pos);
     try ropeQueries(set, stream, l, v, rows, pos);
+    if (k.ranks) |*u| if (u.room.turbo != null) return @import("cuda_kvt_ranks.zig").attend(u, k, stream, l, c, v, rows, pos, host_pos);
     const t, const tk = try tables(l, c);
     const scale = l.scale();
     if (host_pos < l.dense_limit) {
@@ -309,18 +326,24 @@ pub fn attend(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, 
         if (c.pks != 0) if (kv_host.active) |*g| { // host rows: the visible ones, in order, into the slots
             dc = .{ .lc = try g.visible(k.ops, stream, c.lc, c.pt, t.page_rows, pos, rows, l.dense_limit + rows), .ik = c.ik, .ig = c.ig, .pk = c.pk, .pk_rows = c.pk_rows };
         };
-        try denseAttention(k, stream, l, dc, v, pos, dense_rows, nch, part_rows, scale, latent.headBlockFor(rows, l.row()));
+        try denseAttention(k, stream, l, dc, dc.table(l.rowBytes(dc)), v, pos, dense_rows, nch, part_rows, scale, latent.headBlockFor(rows, l.row()));
         stamp.end();
     }
     if (sparseRows(l, host_pos, rows)) {
         // a shared layer's rows attend the lists its indexed layer chose for these rows (left in v.tokens, v.counts)
-        if (ix.own) try sparse.selectTokensProfile(set, k.ops, stream, v.qi, v.ikr + ix.d * 2, kw_rows, c.pk, tk, t, pos, host_pos, rows, ix.heads, ix.d, ix.geom, c.pk_rows - 2, v.select, v.tokens, v.counts, k.split, k.prof);
+        if (ix.own) if (keysApart(&k)) |u| try key_ranks.select(u, k, stream, l, c, v, pos, host_pos, rows) else try sparse.selectTokensProfile(set, k.ops, stream, v.qi, v.ikr + ix.d * 2, kw_rows, c.pk, tk, t, pos, host_pos, rows, ix.heads, ix.d, ix.geom, c.pk_rows - 2, v.select, v.tokens, v.counts, k.split, k.prof);
+        windowMark(k, stream, .pick);
         const stamp = prof.span(k.prof, stream, .mla);
         defer stamp.end();
         if (c.pks != 0) if (kv_host.active) |*g| { // host rows: gather the picks into device slots, attend there
             const slots = try g.gather(k.ops, stream, ix.gate, c.lc, c.pt, t.page_rows, pos, v.tokens, v.counts, rows, ix.geom.width());
             return latent.sparseAttentionFormat(set, stream, v.qa, slots, 0, .{}, v.tokens, v.counts, ix.geom.width(), v.partials, v.ol, rows, l.heads, l.row(), scale);
         };
+        if (k.ranks) |*u| {
+            try u.gather(stream, c.lc, v.tokens, v.counts, rows, ix.geom.width(), ix.own);
+            windowMark(k, stream, .fetch);
+            return latent.sparseAttentionFormat(set, stream, v.qa, c.lc, 0, .{ .kv4 = c.kv4 }, u.room.mapped, v.counts, ix.geom.width(), v.partials, v.ol, rows, l.heads, l.row(), scale);
+        }
         try latent.sparseAttentionFormat(set, stream, v.qa, c.lc, c.ls, t, v.tokens, v.counts, ix.geom.width(), v.partials, v.ol, rows, l.heads, l.row(), scale);
     }
 }
@@ -368,7 +391,7 @@ fn attendLastRow(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratc
     const scale = l.scale();
     if (host_pos < l.dense_limit) { // the same keys today's whole-chunk call read for this row
         var stamp = prof.span(k.prof, stream, .mla);
-        try latent.attentionFormat(k.set, stream, v.qa, c.lc, c.ls, .{ .pt = c.pt, .ps = c.ps }, at, v.partials, v.ol, v.dummy, 1, l.heads, l.row(), nch, scale, latent.headBlockFor(rows, l.row()));
+        try latent.attentionFormat(k.set, stream, v.qa, c.lc, c.ls, t, at, v.partials, v.ol, v.dummy, 1, l.heads, l.row(), nch, scale, latent.headBlockFor(rows, l.row()));
         stamp.end();
     }
     if (sparseRows(l, host_pos, rows)) {
@@ -381,7 +404,7 @@ fn attendLastRow(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratc
 }
 
 /// forward.dense_attention: latent.attention in `part_rows`-row blocks, each at its first row's position.
-fn denseAttention(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, pos: u64, rows: usize, nch: usize, part_rows: usize, scale: f32, hb: usize) !void {
+fn denseAttention(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, t: latent.Table, s: Scratch, pos: u64, rows: usize, nch: usize, part_rows: usize, scale: f32, hb: usize) !void {
     var r0: usize = 0;
     while (r0 < rows) : (r0 += part_rows) {
         const n = @min(part_rows, rows - r0);
@@ -395,18 +418,22 @@ fn denseAttention(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scrat
             at = s.at;
         }
         const qa = s.qa + r0 * l.heads * l.row() * 2;
-        try latent.attentionFormat(k.set, stream, qa, c.lc, c.ls, .{ .pt = c.pt, .ps = c.ps }, at, s.partials, s.ol + r0 * l.heads * l.lw * 2, s.dummy, n, l.heads, l.row(), nch, scale, hb);
+        try latent.attentionFormat(k.set, stream, qa, c.lc, c.ls, t, at, s.partials, s.ol + r0 * l.heads * l.lw * 2, s.dummy, n, l.heads, l.row(), nch, scale, hb);
     }
 }
 
 /// A cache's tables: latent rows `t`, pooled keys `tk` (TF_GLM_KV_HOST: own pages; TF_GLM_KV_SPLIT: own table too).
 fn tables(l: Layer, c: Caches) !struct { latent.Table, latent.Table } {
-    const rb = l.row() * 2;
+    const rb = l.rowBytes(c);
     if (c.ps % rb != 0) return error.LatentShape; // pages whole latent rows apart (the token lists' unit)
     if (c.pkt != 0 and c.pks == 0) return error.LatentShape; // a region of pooled keys has its own stride
-    // an E4M3 cache's sparse lists stay positions (its chunks take each key through the table); BF16's are page rows
-    const t: latent.Table = .{ .pt = c.pt, .ps = c.ps, .page_rows = c.ps / rb, .logical = c.ls != 0 };
-    return .{ t, .{ .pt = if (c.pkt != 0) c.pkt else c.pt, .ps = if (c.pks != 0) c.pks else c.ps, .page_rows = t.page_rows, .logical = t.logical } };
+    const t = c.table(rb);
+    return .{ t, .{ .pt = if (c.pkt != 0) c.pkt else c.pt, .ps = if (c.pks != 0) c.pks else c.ps, .page_rows = t.page_rows, .logical = t.logical, .kv4 = t.kv4 } };
+}
+
+/// This rank's part where the ranks share out this layer's index keys as well as its latent rows.
+fn keysApart(k: *const Kernels) ?*const @import("cuda_kv_ranks.zig").Use {
+    return if (k.ranks) |*u| if (u.room.keys != null) u else null else null;
 }
 
 fn writeKeys(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, rows: usize, pos: u64) !void {
@@ -415,20 +442,25 @@ fn writeKeys(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, r
     const kw_rows = ix.d + ix.heads;
     const t, const tk = try tables(l, c);
     var stamp = prof.span(k.prof, stream, .cache_write);
-    try writeLatent(set, stream, l, c, s, t, pos, rows);
+    if (k.ranks) |*u| try u.write(set, stream, l, c, s, pos, rows) else try writeLatent(set, stream, l, c, s, t, pos, rows);
     stamp.end();
     if (!ix.own) return; // a shared layer keeps no index keys
     stamp = prof.span(k.prof, stream, .index_update);
-    try sparse.indexUpdate(set, stream, s.ikr, kw_rows, s.igr, ix.ln_w, ix.ln_b, ix.ape, c.ik, c.ig, c.pk, tk, pos, rows, ix.geom);
+    if (keysApart(&k)) |u| try key_ranks.write(u, k, stream, l, c, s, pos, rows) else try sparse.indexUpdate(set, stream, s.ikr, kw_rows, s.igr, ix.ln_w, ix.ln_b, ix.ape, c.ik, c.ig, c.pk, tk, pos, rows, ix.geom);
     stamp.end();
 }
 
-/// The latent rows into the cache at pos; a roped row's key columns roped first (k_pe from dp, at pos + r).
+/// A roped row's key columns into s.lat past the latent: k_pe from dp, roped at pos + r.
+pub fn ropeKeys(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, pos: u64, rows: usize) !void {
+    if (l.rope == 0) return;
+    const kpe: latent.RopeRows = .{ .x = s.dp + (l.q_lora + l.lw) * 2, .x_row = l.q_lora + l.row(), .x_head = 0, .out = s.lat + l.lw * 2, .o_row = l.row(), .o_head = 0 };
+    try latent.rope(set, stream, kpe, rows, 1, pos, l.rope_inv);
+}
+
+/// The latent rows into the cache at pos, a roped row's key columns with them.
 pub fn writeLatent(set: glue.Set, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, t: latent.Table, pos: u64, rows: usize) !void {
-    if (l.rope != 0) {
-        const kpe: latent.RopeRows = .{ .x = s.dp + (l.q_lora + l.lw) * 2, .x_row = l.q_lora + l.row(), .x_head = 0, .out = s.lat + l.lw * 2, .o_row = l.row(), .o_head = 0 };
-        try latent.rope(set, stream, kpe, rows, 1, pos, l.rope_inv);
-    }
+    try ropeKeys(set, stream, l, s, pos, rows);
+    if (set.kv4_round) try (set.kv4 orelse return error.NoKv4Kernels).round(stream, s.lat, l.row(), rows);
     try latent.latentWriteFormat(set, stream, s.lat, l.row(), c.lc, c.ls, t, pos, rows, l.row());
 }
 

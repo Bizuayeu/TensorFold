@@ -54,7 +54,7 @@ fn w4(comptime module: []const u8) []const u8 {
 const P = "model.language_model.";
 
 /// The checkpoint's forms: nvidia's NVFP4, FP4-Local's block FP8 added, its MXFP8 too, or MXFP8 in every layer.
-pub const Kind = enum { nvfp4, fp8pb, local, mxfp8, @"mxfp8-wide", tfq6 };
+pub const Kind = enum { nvfp4, fp8pb, local, mxfp8, @"mxfp8-wide", tfq6, full, loop };
 
 fn nv4(comptime module: []const u8) []const u8 {
     return "\"" ++ P ++ module ++ "\": {\"quant_algo\": \"NVFP4\", \"group_size\": 16}";
@@ -68,9 +68,10 @@ fn mx8(comptime name: []const u8) []const u8 {
     return "\"" ++ name ++ "\": {\"quant_algo\": \"MXFP8\", \"weight_block_size\": [1, 32]}";
 }
 
-const Out = struct {
+pub const Out = struct {
     a: std.mem.Allocator,
     rng: std.Random,
+    prefix: []const u8 = "model.",
     list: std.ArrayList(New) = .empty,
     wide: bool = false, // mxfp8() stores the bf16 its values equal
 
@@ -79,13 +80,13 @@ const Out = struct {
     }
 
     /// bf16 values uniform in [-scale, scale).
-    fn bf16(o: *Out, name: []const u8, shape: []const usize, scale: f32) !void {
+    pub fn bf16(o: *Out, name: []const u8, shape: []const usize, scale: f32) !void {
         const v = try o.a.alloc(u16, count(shape));
         for (v) |*x| x.* = bf16Of((o.rng.float(f32) * 2 - 1) * scale);
         try o.put(name, .bf16, shape, std.mem.sliceAsBytes(v));
     }
 
-    fn bf16Const(o: *Out, name: []const u8, shape: []const usize, value: f32) !void {
+    pub fn bf16Const(o: *Out, name: []const u8, shape: []const usize, value: f32) !void {
         const v = try o.a.alloc(u16, count(shape));
         @memset(v, bf16Of(value));
         try o.put(name, .bf16, shape, std.mem.sliceAsBytes(v));
@@ -99,19 +100,19 @@ const Out = struct {
     }
 
     /// f32 values uniform in [lo, hi).
-    fn f32s(o: *Out, name: []const u8, shape: []const usize, lo: f32, hi: f32) !void {
+    pub fn f32s(o: *Out, name: []const u8, shape: []const usize, lo: f32, hi: f32) !void {
         const v = try o.a.alloc(f32, count(shape));
         for (v) |*x| x.* = lo + o.rng.float(f32) * (hi - lo);
         try o.put(name, .f32, shape, std.mem.sliceAsBytes(v));
     }
 
     /// A [k]-wide linear's rows scaled about 1/sqrt(k).
-    fn linear(o: *Out, name: []const u8, n: usize, k: usize) !void {
+    pub fn linear(o: *Out, name: []const u8, n: usize, k: usize) !void {
         try o.bf16(name, &.{ n, k }, 1.0 / @sqrt(@as(f32, @floatFromInt(k))));
     }
 
     /// modelopt NVFP4: random e2m1 codes, e4m3 block scales 0.5 to 1.875, a global scale near 1/(6 sqrt(k)).
-    fn nvfp4(o: *Out, base: []const u8, n: usize, k: usize) !void {
+    pub fn nvfp4(o: *Out, base: []const u8, n: usize, k: usize) !void {
         try o.w4a16(base, n, k);
         try o.scalar(try cat(o.a, base, ".input_scale"), 1.0);
     }
@@ -286,6 +287,7 @@ fn moe(o: *Out, i: usize, routed: Experts, fp8: bool, mx: bool) !void {
 }
 
 pub fn run(gpu: check.Gpu, out_dir: []const u8, form: Kind) !void {
+    if (form == .full or form == .loop) return @import("glm_synth_full.zig").run(gpu, out_dir, modelopt_block, form == .loop);
     var arena = std.heap.ArenaAllocator.init(gpu.gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -325,6 +327,7 @@ pub fn run(gpu: check.Gpu, out_dir: []const u8, form: Kind) !void {
         .mxfp8 => mxfp8_block,
         .@"mxfp8-wide" => wide_block,
         .tfq6 => tfq6_block,
+        .full, .loop => unreachable,
     };
     const cfg = try std.mem.concat(a, u8, &.{ text[0..end], block, text[end..] });
     _ = try glm.config.parse(a, cfg);
@@ -354,6 +357,7 @@ pub fn run(gpu: check.Gpu, out_dir: []const u8, form: Kind) !void {
         .mxfp8 => ", as local with layer 1's attention, indexer and shared in MXFP8",
         .tfq6 => ", as mxfp8 with layer 1's experts in a TFQ v6 shard",
         .@"mxfp8-wide" => ", mxfp8's values with every MXFP8 matrix stored bf16",
+        .full, .loop => unreachable,
     };
     check.pass("glm-synth: {d} tensors, {d} MiB, config {d} layers {d} experts vocabulary {d}{s}, dc.json in {s}", .{ o.list.items.len, bytes >> 20, layers, experts, vocab, forms, out_dir });
 }

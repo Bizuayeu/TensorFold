@@ -14,7 +14,7 @@ pub const SharedPricePolicy = enum { require_table, flashnext_cuda_mtp };
 
 pub const DraftKv = struct {
     bytes: u64,
-    dtype: enum { bf16, f16, fp8, fp8_bf16, f32 },
+    dtype: enum { bf16, f16, fp8, fp8_bf16, fp4_fp8, f32 },
     scope: enum { stream, stream_limit, rank } = .stream,
 };
 

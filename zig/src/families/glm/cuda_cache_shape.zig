@@ -13,6 +13,7 @@ pub const Shape = struct {
     keys: usize, // index key and gate rows a cache holds: a ring of index_ring, or maxInt for a whole sequence's
     shared: std.StaticBitSet(config.max_layers) = .empty, // caches whose layer keeps no index keys (full GLM-5.3's)
     kv8: bool = false, // E4M3 latent rows (codes and fp32 scales) instead of bf16
+    kv4: bool = false, // cuda_kv4.zig's rows instead of bf16
 
     /// `caches` caches: the loaded layers' (full GLM-5.3: all DSA, cache j is layer j's), then the MTP layer's.
     pub fn of(c: anytype, caches: usize) Shape {
@@ -20,7 +21,7 @@ pub const Shape = struct {
     }
 
     pub fn ofFormat(c: anytype, caches: usize, kv8: bool) Shape {
-        var s: Shape = .{ .caches = caches, .row = c.latentRow(), .i_dim = c.i_dim, .pool = c.kpool, .keys = @import("cuda_state.zig").index_ring, .kv8 = kv8 };
+        var s: Shape = .{ .caches = caches, .row = c.latentRow(), .i_dim = c.i_dim, .pool = c.kpool, .keys = @import("cuda_state.zig").index_ring, .kv8 = kv8, .kv4 = c.kv4 };
         if (c.dsa) for (0..caches -| 1) |j| if (c.shared.isSet(j)) s.shared.set(j);
         return s;
     }
@@ -39,11 +40,21 @@ pub const Shape = struct {
 
     /// One cache's latent rows on a page, and their pooled keys.
     pub fn latentBytes(s: Shape) usize {
-        return if (s.kv8) page_rows * (s.row + 4) else page_rows * s.row * 2;
+        return page_rows * if (s.kv8) s.row + 4 else s.pageRow();
+    }
+
+    /// The bytes a page's rows are counted in (a token list's unit): bf16's, or a 4-bit row's.
+    pub fn pageRow(s: Shape) usize {
+        return if (s.kv4) config.kv4_row_bytes else s.row * 2;
+    }
+
+    /// A pooled key's bytes.
+    pub fn keyRow(s: Shape) usize {
+        return if (s.kv4) config.kv4_key_bytes else s.i_dim * 2;
     }
 
     pub fn pkBytes(s: Shape) usize {
-        return page_rows / s.pool * s.i_dim * 2;
+        return page_rows / s.pool * s.keyRow();
     }
 
     /// One keyed cache's part of a page: its latent rows, then their pools' keys.
@@ -58,7 +69,7 @@ pub const Shape = struct {
 
     /// A page's bytes: every cache's part, padded to whole latent rows (page_rows a page) and whole token bytes.
     pub fn pageBytes(s: Shape) u64 {
-        const unit = s.row * 2 / std.math.gcd(s.row * 2, page_rows) * page_rows;
+        const unit = s.pageRow() / std.math.gcd(s.pageRow(), page_rows) * page_rows;
         return (s.cacheAt(s.caches) + unit - 1) / unit * unit;
     }
 
@@ -71,6 +82,7 @@ pub const Shape = struct {
     pub fn placeCache(s: Shape, x: anytype, p: anytype, table: u64, j: usize) void {
         x.lc = p.kv + s.cacheAt(j);
         x.ls = if (s.kv8) x.lc + page_rows * s.row else 0;
+        x.kv4 = s.kv4;
         x.pk = if (!s.pooled(j)) 0 else if (p.pk != 0) p.pk + s.pooledBefore(j) * s.pkBytes() else x.lc + s.latentBytes();
         x.pks = p.pk_page;
         x.pt = table;

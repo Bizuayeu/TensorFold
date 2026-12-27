@@ -91,11 +91,12 @@ pub fn cacheBytes(capacity: usize, lw: usize, kv8: bool) !usize {
     return std.math.mul(usize, capacity, row);
 }
 
-/// On pages: table (i32 page ids), byte/row page steps, and `logical` (sparse lists stay positions for paged E4M3).
-pub const Table = struct { pt: u64 = 0, ps: u64 = 0, page_rows: u64 = 0, logical: bool = false };
+/// On pages: table (i32 page ids), byte/row page steps; `logical`: lists stay positions (E4M3); `kv4`: cuda_kv4 rows.
+pub const Table = struct { pt: u64 = 0, ps: u64 = 0, page_rows: u64 = 0, logical: bool = false, kv4: bool = false };
 
 /// BF16 rows through `t`, or E4M3 codes and scales (scales nonzero), contiguous or on KV pages (`t.pt` nonzero).
 pub fn latentWriteFormat(set: glue.Set, stream: cuda.Stream, lat: u64, lat_stride: usize, cache: u64, scales: u64, t: Table, pos: u64, rows: usize, lw: usize) !void {
+    if (t.kv4) return (set.kv4 orelse return error.NoKv4Kernels).write(stream, lat, lat_stride, cache, pos, t.pt, t.ps, rows);
     if (scales == 0) return latentWrite(set, stream, lat, lat_stride, cache, t, pos, rows, lw);
     if (lw != 512) return error.LatentShape;
     var a: cuda.Args = .{};
@@ -129,16 +130,19 @@ pub fn attentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, 
     try merge(set, stream, p, out, dummy, rows, heads, lw, nch, false);
 }
 
-/// latent._dense_chunks/_sparse_chunks; BF16 and paged E4M3 pass page table `t.pt` and byte step `t.ps`.
-fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, pos: u64, tokens: u64, counts: u64, p: Partials, rows: usize, heads: usize, lw: usize, nch: usize, w: usize, scale: f32, hb: usize, sparse: bool) !void {
+/// latent._dense_chunks/_sparse_chunks into `p`, for `merge`; BF16 and paged E4M3 take page table `t.pt`, step `t.ps`.
+pub fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, pos: u64, tokens: u64, counts: u64, p: Partials, rows: usize, heads: usize, lw: usize, nch: usize, w: usize, scale: f32, hb: usize, sparse: bool) !void {
     const rope_cols = try ropeOf(lw);
     const kv8 = scales != 0;
     const paged8 = kv8 and t.pt != 0;
+    if (t.kv4 and rope_cols == 0) return error.LatentShape;
     if (rope_cols != 0) {
         if (kv8) return error.LatentShape; // the E4M3 cache holds the latent alone
         if (hb != heads_tile) return error.HeadBlock;
         const on: cuda.mla.On = .{ .pt = t.pt, .ps = t.ps, .tokens = tokens, .counts = counts, .w = w, .sparse = sparse };
-        return (try roped(set)).chunksOn(stream, qa, cache, pos, on, .{ .po = p.po, .pm = p.pm, .pl = p.pl }, rows, heads, nch, scale);
+        const out: cuda.mla.Partials = .{ .po = p.po, .pm = p.pm, .pl = p.pl };
+        if (t.kv4) return (set.kv4 orelse return error.NoKv4Kernels).chunksOn(stream, qa, cache, pos, on, out, rows, heads, nch, scale);
+        return (try roped(set)).chunksOn(stream, qa, cache, pos, on, out, rows, heads, nch, scale);
     }
     // a paged sparse list's units are the kernel's: positions for E4M3 (Table.logical), the BF16 rows otherwise
     if (sparse and t.pt != 0 and t.logical != paged8) return error.TokenUnits;

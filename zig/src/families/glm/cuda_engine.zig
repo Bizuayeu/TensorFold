@@ -148,6 +148,8 @@ pub const Engine = struct {
             return err;
         };
         var c = try @import("config_dsa.zig").of(gpa, text);
+        try @import("cuda_kv4.zig").admit(&c, o.settings);
+        try @import("cuda_kv_ranks.zig").admit(&c, o.settings);
         const is_tfq6 = !is_tfq3 and @import("cuda_tfq6.zig").has(gpa, io, checkpoint, &c);
         if (is_tfq3 or is_tfq6) c.enableTfqAlign();
         var stream = try cuda.Stream.init(d, false);
@@ -185,6 +187,12 @@ pub const Engine = struct {
         const block32 = if (is_tfq3 or exl3.isExl3(gpa, text) or @import("cuda_admit.zig").plain(gpa, text)) null else try @import("cuda_experts.zig").wantsBlock32(gpa, text);
         var m = try fw.Modules.load(d, ctx, block32, c.rope != 0, is_tfq3, if (is_tfq6) .{ .width = share.moeMost(&c), .dims = c.hidden } else null);
         errdefer m.deinit();
+        m.loop_apart = c.loop.body > 0 and (c.kv4 or c.kv_ranks or o.settings.loop_apart);
+        if (o.settings.kv4 or o.settings.kv4_round or m.loop_apart) m.kv4 = try @import("cuda_kv4.zig").Kernels.load(d);
+        if (c.kvt or o.settings.kvt_rate != 0) m.kv4.?.turbo = try @import("cuda_kvt.zig").Kernels.load(d, if (c.kvt) @import("cuda_kvt.zig").stored_rate else o.settings.kvt_rate);
+        m.kv4_round = o.settings.kv4_round;
+        if (c.kv_ranks) m.kv_ranks = try @import("cuda_kv_ranks.zig").Kernels.load(d);
+        m.kv_ranks_poison = o.settings.kv_ranks_poison;
         if (c.exl3_mul1) m.mul1 = try @import("cuda_mul1.zig").Runtime.init(d);
         const pair = prompt_pair.wanted(o.settings.pair, o.settings.solo, world);
         const joint_experts = pair and o.settings.pair_experts;
@@ -207,8 +215,11 @@ pub const Engine = struct {
         if (held.count > 1) try held_shares.refused(&o, o.drafter, o.vision != null or has_packs);
         const tiler: tile.Tiler = .{ .gpa = gpa, .mk = &e.m.mm, .s = stream, .d = d, .enabled = o.settings.tiled, .dense = o.settings.dense_bits, .head = o.settings.head_bits, .packs = &e.packs };
         const mtp_load: weights.MtpLoad = if (!e.mtp) .none else if (o.drafter) .draft_only else .full;
-        e.w = try @import("cuda_load_owner.zig").finish(try weights.load(gpa, io, d, stream, e.m.tools(), checkpoint, c, share, layers, mtp_load), tiler, tile.Tiler.apply);
+        var tools = e.m.tools();
+        tools.embed_file = o.settings.embed_file;
+        e.w = try @import("cuda_load_owner.zig").finish(try weights.load(gpa, io, d, stream, tools, checkpoint, c, share, layers, mtp_load), tiler, tile.Tiler.apply);
         errdefer e.w.deinit();
+        if (c.kvt) try e.m.kv4.?.turbo.?.turnWeights(stream, &e.w);
         errdefer {
             gpa.free(e.packs.ptrs);
             gpa.free(e.packs.bits);
@@ -235,6 +246,7 @@ pub const Engine = struct {
         errdefer if (e.pair) |*p| p.deinit();
         e.bd = try fw.Buffers.init(d, &e.w, fw.window_rows, false, o.capacity, e.m.mla_ovn);
         errdefer e.bd.deinit();
+        if (e.bd.kv_ranks) |*x| e.bp.kv_ranks.?.lend(x);
         if (e.mtpHead()) e.bm = try fw.Buffers.init(d, &e.w, fw.window_rows, false, o.capacity, e.m.mla_ovn);
         errdefer if (e.bm) |*b| b.deinit();
         if (e.mtp) e.bs = try fw.Buffers.initShared(d, &e.w, shared_rows, o.capacity, e.m.mla_ovn);

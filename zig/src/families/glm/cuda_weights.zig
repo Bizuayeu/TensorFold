@@ -40,7 +40,7 @@ pub const MtpLoad = enum { none, draft_only, full };
 pub const Mtp = struct { enorm: u64, hnorm: u64, eh: projection.Proj, norm: u64, layer: Layer, draft: @import("cuda_tfq3.zig").DraftHead };
 
 /// The kernels a load runs: affine4_pack's tf_pack_dense, the FP8 lane, and the MTP head's quantizers and 4-bit tiling.
-pub const Tools = struct { pack_dense: cuda.Function, lane: *const cuda.qmmf.Lane, quant: ?*const quant.Kernels = null, q4: ?*const q4.Kernels = null, mul1: ?*@import("cuda_mul1.zig").Runtime = null };
+pub const Tools = struct { pack_dense: cuda.Function, lane: *const cuda.qmmf.Lane, quant: ?*const quant.Kernels = null, q4: ?*const q4.Kernels = null, mul1: ?*@import("cuda_mul1.zig").Runtime = null, embed_file: bool = false };
 
 /// A loaded tensor by the Python family's attribute path, for digests against its weights.
 pub const Named = struct { name: []u8, ptr: u64, len: usize };
@@ -49,6 +49,7 @@ pub const Weights = struct {
     config: cfg.Config,
     share: shard.Share,
     embed: u64 = 0, // bf16 [vocab][dims]
+    table: ?@import("cuda_embed_file.zig").Table = null, // TF_GLM_EMBED_FILE: `embed` is its address
     layers: []Layer = &.{},
     norm: glue.Norm = .{ .bf16 = 0 },
     head: projection.Proj = .{ .bf16 = 0 }, // [share.vocab][dims]: bf16, or MXFP8 for the lane
@@ -63,6 +64,7 @@ pub const Weights = struct {
     pub fn deinit(w: *Weights) void {
         if (w.tfq3) |t| t.deinit(w.gpa);
         for (w.buffers.items) |*b| b.free();
+        if (w.table) |*t| t.close();
         for (w.named.items) |n| w.gpa.free(n.name);
         w.buffers.deinit(w.gpa);
         w.named.deinit(w.gpa);
@@ -486,6 +488,7 @@ fn recipeTable(r: *const core.modelopt.Recipes) ?*const core.modelopt.Recipes {
 
 /// weights.load: embedding, layers, final norm, head rows (bf16, MXFP8), and optional MTP head (`mtp_load`).
 pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, mtp_load: MtpLoad) !Weights {
+    if (tools.embed_file and @import("cuda_tfq3.zig").isTfq3(gpa, io, dir)) return error.TableNotReadable; // its table is coded
     if (@import("cuda_tfq3.zig").isTfq3(gpa, io, dir)) return @import("cuda_tfq3.zig").loadWeights(gpa, io, d, stream, tools, dir, c, share, layers, mtp_load);
     if (c.exl3_mul1 and !c.dsa and share.world != 1) return error.Mul1NeedsSingleRank; // KDA's fused qkv is not cut
     if (c.exl3_mul1 and !c.dsa and (mtp_load == .draft_only or (mtp_load == .full and c.mtp > 0))) return error.Mul1MtpNotLoaded;
@@ -509,8 +512,16 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: c
     try @import("cuda_load_ahead.zig").layers(&L, prefix, layers, w.layers);
     const embedding = try L.get("embed_tokens.weight", .{});
     try validateEmbedding(embedding, L.w.config);
-    try L.whole(embedding, .bf16);
-    w.embed = try L.put("embed", .{});
+    if (tools.embed_file) {
+        const at = try L.ck.locate(L.last);
+        if (embedding.dtype != .bf16 or at.len != embedding.bytes.len) return error.TableNotReadable; // as stored alone
+        w.table = try @import("cuda_embed_file.zig").Table.open(d, at, c.hidden * 2);
+        w.embed = w.table.?.address();
+        std.log.info("glm: TF_GLM_EMBED_FILE=1, the token table's {d} MiB stay in the checkpoint file", .{at.len >> 20});
+    } else {
+        try L.whole(embedding, .bf16);
+        w.embed = try L.put("embed", .{});
+    }
     w.norm = try L.norm("norm.weight", .{}, "norm");
     try @import("cuda_loop.zig").loadGates(&L, io, dir);
     const vocab: formats.Part = .{ .rel = "lm_head", .rows = .{ share.vocab.lo, share.vocab.hi } };

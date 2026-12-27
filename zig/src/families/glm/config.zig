@@ -23,6 +23,11 @@ pub const Activation = enum(u8) {
 /// List entries a decode attention block takes: the same at every window width, so every row's sums keep one order.
 pub const attn_span = 128;
 
+/// A 4-bit latent cache row (kernels/cuda/kv_fp4.cuh's ROW).
+pub const kv4_row_bytes = 360;
+/// Its index key (KEY_ROW).
+pub const kv4_key_bytes = 132;
+
 pub const Config = struct {
     hidden: u32 = 4096,
     layers: u32 = 45,
@@ -31,6 +36,9 @@ pub const Config = struct {
     head_unit: u32 = 64, // the vocabulary's TP cut in whole units: 128 for EXL3/TFQ, whose matrices split at 128 columns
     exl3_mul1: bool = false, // all-mul1 projections, kept separate from the routed-only mcg checkpoints
     exl3: bool = false, // EXL3 routed experts; mul1 additionally stores non-expert projections packed
+    kv4: bool = false, // TF_GLM_KV4: a latent cache row is cuda_kv4.zig's 360 bytes, not bf16 values
+    kvt: bool = false, // TF_GLM_KV4=tfq4.5: a backbone layer's are cuda_kvt_ranks.zig's, of the same bytes
+    kv_ranks: bool = false, // TF_GLM_KV_RANKS: a rank's cache holds cuda_kv_ranks.zig's part of a sequence's latent rows
     tfq_align: bool = false, // 128-aligned TP splits on dense/moe/shared/vocab for TFQ3/TFQ4/TFQ5 checkpoints
     eps: f32 = 1e-5,
     dense_layers: u32 = 3,
@@ -130,6 +138,16 @@ pub const Config = struct {
     /// A latent cache row's values: the kv_lora latent, then its roped key dims.
     pub fn latentRow(c: *const Config) u32 {
         return c.kv_lora + c.rope;
+    }
+
+    /// The bytes one takes: bf16 values, 4-bit codes with their scales, or (`kv8`) E4M3 codes, their fp32 scale apart.
+    pub fn latentRowBytes(c: *const Config, kv8: bool) u32 {
+        return if (c.kv4) kv4_row_bytes else if (kv8) c.latentRow() else c.latentRow() * 2;
+    }
+
+    /// The bytes a pooled index key takes: bf16 values, or beside 4-bit latent rows E4M3 codes and their fp32 scale.
+    pub fn pooledRowBytes(c: *const Config) u32 {
+        return if (c.kv4) kv4_key_bytes else c.i_dim * 2;
     }
 
     /// Keys a sparse row attends: index_topk from whole blocks plus the tail of its partial block.

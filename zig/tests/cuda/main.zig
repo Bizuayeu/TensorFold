@@ -470,6 +470,8 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "gqa6-prompt-pair")) return @import("contract_paged_pair.zig").compare(gpu);
     if (std.mem.eql(u8, cmd, "kernel-contract")) return contract_tests.run(gpu, rest);
     if (std.mem.eql(u8, cmd, "glm-loop-mla")) return @import("glm_loop_mla_device.zig").runAll(gpu);
+    if (std.mem.eql(u8, cmd, "glm-kv4-rows")) return @import("glm_kv4_tests.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "glm-kv4-engine")) return @import("glm_kv4_engine_tests.zig").run(gpu, try arg(rest, 0));
     if (std.mem.eql(u8, cmd, "nemochonk-vision-contract")) return @import("contract_nemochonk_vision.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "muse-glimmer-exl3-seam")) return @import("contract_muse_glimmer_attn.zig").seamCheck(gpu);
     if (std.mem.eql(u8, cmd, "gb10-grouped-contract")) return @import("contract_gb10_many.zig").runAll(gpu);

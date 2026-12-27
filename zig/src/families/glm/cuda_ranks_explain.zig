@@ -10,6 +10,7 @@ pub fn explain(f: Fingerprint.Field) []const u8 {
         .keep_seqs => "TF_GLM_KEEP_SEQS",
         .kept_slot => "TF_GLM_KEPT_SLOT",
         .kv8 => "--kv-cache fp8",
+        .kv4 => "TF_GLM_KV4, TF_GLM_KV4_ROUND or TF_GLM_KV_RANKS",
         .pages => "TF_KV_PAGES (unset or auto pages from two ranks)",
         .kv_split => "TF_GLM_KV_SPLIT",
         .prompt_fixed_k => "TF_GLM_PROMPT_K",

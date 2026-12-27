@@ -226,6 +226,8 @@ pub const usage =
     \\  rope-yarn                 YaRN rope in tf_q35_rope, tf_q35_rope8 and tf_q36m_norm_rope against float64, to 1M
     \\  glm-loop-streams <ckpt>   GLM-5.4 windows and prompt pieces of several streams in one pass against each stream alone, byte for byte
     \\  glm-loop-mla              GLM-5.4 looped MLA against its lane model: batch vs rows alone, chunk vs decode, controls red
+    \\  glm-kv4-rows              4-bit latent cache rows against the host's bytes, and attention over them against rounded bf16 rows
+    \\  glm-kv4-engine <ckpt>     full GLM's engine on 4-bit cache rows against bf16 rows rounded to them, every logit
     \\  kernel-contract-limits DIR   each registered launch against release SMs or sm_110 in DIR's fatbins
     \\  pocket-contract           Nemotron's pocket kernels (learned neurons) through gates 1-4, controls red
     \\  flashnext-modelopt-contract  Flash Next NVFP4's BF16 dense and FP8 MTP-expert downs through gates 1-4
@@ -290,7 +292,7 @@ pub const usage =
     \\  kolibri-pages MODEL TEXT N  Kolibri-1: full layers in pool pages == linear caches, replies and logits
     \\  kolibri-greedy MODEL PROMPTS N OUT  Kolibri-1 greedy from each prompt (JSON id lists): ids and top-2 margins
     \\  kolibri-logits MODEL IDS OUT [PROMPTS]  Kolibri-1's teacher-forced fp32 logits of 2,048 prompt rows; each prompt's last
-    \\  glm-synth <dir> [fp8pb|local|mxfp8|mxfp8-wide|tfq6]  a synthetic GLM-5.3-Flash checkpoint (2 layers, 16 experts) and its dc.json for the lane checks
+    \\  glm-synth <dir> [fp8pb|local|mxfp8|mxfp8-wide|tfq6|full|loop]  a synthetic GLM-5.3-Flash checkpoint (2 layers, 16 experts) and its dc.json for the lane checks
     \\  glm-tfq6-width <ckpt>    TFQ v6 experts cut by width at TP 1, 2 and 3, the ranks summed against the whole layer
     \\  glm-twin-check <ckpt> <ckpt>  the same prompts through two checkpoints of the same values in two formats: how far the logits stand apart
     \\  glm-loader-gate <ckpt>   every rank's uploads at TP 1, 2 and 3 against the checkpoint cut on the host, byte for byte

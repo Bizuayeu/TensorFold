@@ -167,6 +167,16 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
     const index_emulated = b.addRunArtifact(index_emulate);
     index_emulated.expectExitCode(0);
     b.step("test-glm-index-emulate", "GLM's prompt indexer kernels as host C++ against a plain top-K and a model of tf_glm_scores").dependOn(&index_emulated.step);
+    // the 4-bit cache rows' own header (kv_fp4.cuh) as host C++ against a float64 model
+    const kv4 = b.addExecutable(.{ .name = "glm-kv4-emulate", .root_module = b.createModule(.{ .target = host, .optimize = .ReleaseSafe, .link_libcpp = true }) });
+    kv4.root_module.addCSourceFile(.{ .file = b.path("tools/glm_kv4_emulate/emulate.cpp"), .flags = &.{ "-std=c++20", "-O2", "-ffp-contract=off" } });
+    kv4.root_module.addIncludePath(b.path("zig/kernels/cuda"));
+    const kv4_run = b.addRunArtifact(kv4);
+    kv4_run.expectExitCode(0);
+    const kv4_host = b.step("test-glm-kv4-host", "The 4-bit latent cache row's encoder and decoder as host C++ against a float64 model, and its recorded CUDA launches");
+    kv4_host.dependOn(&kv4_run.step);
+    kv4_host.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM KV4:"} })).step);
+    b.step("test-glm-long-host", "Full GLM's 1M parts: its KV over three ranks, the token table in its file, the select's rows, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "GLM KV thirds:", "GLM embedding: a table left", "GLM index: full GLM's select" } })).step);
     const direct_gather = b.step("test-glm-rev25-host", "GLM index and direct-gather host bytes and opt-in environment coverage");
     const direct_emulated = b.addRunArtifact(index_emulate);
     direct_emulated.addArg("--rev25");
@@ -250,7 +260,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
     b.step("test-glm-kept-slot-host", "Resident layout partition, strict opt-out parsing and rank agreement without devices").dependOn(&resident.step);
     step.dependOn(&resident.step);
     b.step("test-glm-prompt-settings-host", "Actual opt-in settings and rank agreement on the CPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "prompt K experiment", "TF_GLM_PAIR_EXPERTS", "TF_GLM_PREFILL_OVERLAP", "startup switches", "nvfp4 paired prompt staging bytes", "plan sizes as the Python" } })).step);
-    b.step("test-glm-dsa-columns-host", "GLM DSA output-column sharding, environment and gather planning without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "GLM strict env:", "GLM DSA columns:", "GLM DSA column transport:", "GLM DSA load:", "GLM TFQ6:" } })).step);
+    b.step("test-glm-dsa-columns-host", "GLM DSA output-column sharding, environment and gather planning without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "GLM strict env:", "GLM DSA columns:", "GLM DSA column transport:", "GLM DSA load:", "GLM TFQ6:", "GLM KV4:", "GLM DSA block:", "GLM latent:" } })).step);
     const preflight = b.createModule(.{
         .root_source_file = b.path("zig/glm_dsa_preflight_host.zig"),
         .target = host,

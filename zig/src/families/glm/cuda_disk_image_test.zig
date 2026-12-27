@@ -93,6 +93,21 @@ pub const Model = struct {
     }
 };
 
+/// Full GLM's shapes on four DSA layers, the last without index keys: 4-bit latent rows and 8-bit keys.
+const Four = struct {
+    layers: [4]weights.Layer,
+    w: weights.Weights,
+
+    fn init(m: *Four) !void {
+        for (&m.layers) |*l| l.mixer = .{ .mla = undefined };
+        m.w = undefined;
+        m.w.config = .{ .rope = 64, .kpool = 1, .dsa = true, .kv4 = true };
+        m.w.config.shared.set(3);
+        m.w.share = try shard.Share.of(&m.w.config, 0, 3);
+        m.w.layers = &m.layers;
+    }
+};
+
 test "GLM disk image: the lease bytes the image counts are the snapshot plan's, at each position and head length" {
     var m: Model = undefined;
     try m.init();
@@ -112,30 +127,32 @@ test "GLM disk image: the lease bytes the image counts are the snapshot plan's, 
     }
 }
 
-test "GLM disk image: full GLM-5.3's lease bytes are the plan's too: 576-wide rows, pools of 1, shared layers keyless" {
-    var layers: [78]weights.Layer = undefined;
-    for (&layers) |*l| l.mixer = .{ .mla = undefined };
-    var w: weights.Weights = undefined;
-    w.config = .{ .rope = 64, .kpool = 1, .dsa = true };
-    for (3..78) |i| if (i < 6 or (i - 6) % 4 != 0) w.config.shared.set(i); // 0-2 and 6, 10, .., 74 index
-    w.share = try shard.Share.of(&w.config, 0, 1);
-    w.layers = &layers;
-    var d = H.driver();
-    var st = try State.initFormat(std.testing.allocator, &d, &w, capacity, false);
-    defer st.deinit();
-    const sh = try image.Shape.of(&st, &w.config, capacity, true);
-    try expect(sh.pool == 1 and sh.latent == 576 * 2 and sh.keyless.count() == 57);
-    for ([_]u32{ 1, 2048, 4097, 6144 }) |at| for ([_]u64{ at - 1, at, sh.headRows(at) }) |mtp| {
-        const plan = try Plan.init(&st, &w.config, at, mtp, 0);
-        try expectEqual(@as(u64, plan.len), image.leaseBytes(sh, at, mtp));
-    };
-    var parts: std.ArrayList(image.Part) = .empty;
-    defer parts.deinit(std.testing.allocator);
-    // any row: pools of 1
-    try image.storeParts(sh, &.{ sh.prefix, sh.prefix, sh.prefix }, 4097, &parts, std.testing.allocator);
-    var rows: u64 = 0;
-    for (parts.items) |x| rows += @intFromBool(x.row != 0);
-    try expectEqual(@as(u64, 78 + 21), rows); // every layer's latent rows, the 21 indexed layers' pooled keys
+test "GLM disk image: full GLM-5.3's lease bytes are the plan's too: 576-wide rows (bf16 or 4 bits), pools of 1, shared layers keyless" {
+    for ([_]bool{ false, true }) |kv4| {
+        var layers: [78]weights.Layer = undefined;
+        for (&layers) |*l| l.mixer = .{ .mla = undefined };
+        var w: weights.Weights = undefined;
+        w.config = .{ .rope = 64, .kpool = 1, .dsa = true, .kv4 = kv4 };
+        for (3..78) |i| if (i < 6 or (i - 6) % 4 != 0) w.config.shared.set(i); // 0-2 and 6, 10, .., 74 index
+        w.share = try shard.Share.of(&w.config, 0, 1);
+        w.layers = &layers;
+        var d = H.driver();
+        var st = try State.initFormat(std.testing.allocator, &d, &w, capacity, false);
+        defer st.deinit();
+        const sh = try image.Shape.of(&st, &w.config, capacity, true);
+        try expect(sh.pool == 1 and sh.latent == @as(u32, if (kv4) 360 else 576 * 2) and sh.pooled_row == @as(u32, if (kv4) 132 else 256) and sh.keyless.count() == 57);
+        for ([_]u32{ 1, 2048, 4097, 6144 }) |at| for ([_]u64{ at - 1, at, sh.headRows(at) }) |mtp| {
+            const plan = try Plan.init(&st, &w.config, at, mtp, 0);
+            try expectEqual(@as(u64, plan.len), image.leaseBytes(sh, at, mtp));
+        };
+        var parts: std.ArrayList(image.Part) = .empty;
+        defer parts.deinit(std.testing.allocator);
+        // any row: pools of 1
+        try image.storeParts(sh, &.{ sh.prefix, sh.prefix, sh.prefix }, 4097, &parts, std.testing.allocator);
+        var rows: u64 = 0;
+        for (parts.items) |x| rows += @intFromBool(x.row != 0);
+        try expectEqual(@as(u64, 78 + 21), rows); // every layer's latent rows, the 21 indexed layers' pooled keys
+    }
 }
 
 test "GLM disk image: the longest state is the capacity, so the staging floor prices it" {
@@ -193,20 +210,42 @@ test "GLM disk image: the store's rows are by position from 0 in whole blocks; r
 }
 
 test "GLM disk image: a kept state's image read out of its lease restores every planned byte into another sequence" {
-    try roundTrip(2048);
+    var m: Model = undefined;
+    try m.init();
+    try roundTrip(&m.w, 2048);
 }
 
 test "GLM disk image: the same inside a pool, where the unfinished pool's keys stay the state's own" {
-    try roundTrip(2051);
-}
-
-fn roundTrip(at: u32) !void {
     var m: Model = undefined;
     try m.init();
+    try roundTrip(&m.w, 2051);
+}
+
+test "GLM disk image: 4-bit rows and 8-bit index keys come back byte for byte, each row and key where its position says" {
+    var m: Four = undefined;
+    try m.init();
+    for ([_]u32{ 2048, 2051 }) |at| try roundTrip(&m.w, at);
+    var d = H.driver();
+    var st = try State.initFormat(std.testing.allocator, &d, &m.w, capacity, false);
+    defer st.deinit();
+    const sh = try image.Shape.of(&st, &m.w.config, capacity, true);
+    try expect(sh.latent == 360 and sh.pooled_row == 132 and sh.pool == 1 and !sh.scales);
+    var list: std.ArrayList(image.Part) = .empty;
+    defer list.deinit(std.testing.allocator);
+    try image.parts(sh, 2051, &list, std.testing.allocator);
+    var held = [_]usize{ 0, 0 };
+    for (list.items) |p| if (p.row > 0) {
+        held[@intFromBool(p.row == 132)] += 1;
+        try expect((p.row == 360 or p.row == 132) and p.per == 1 and p.bytes == 2051 * @as(u64, p.row));
+    };
+    try expectEqual([_]usize{ 4, 3 }, held); // every layer's latent rows, the indexed layers' keys
+}
+
+fn roundTrip(w: *weights.Weights, at: u32) !void {
     var d = H.driver();
     const a = std.testing.allocator;
-    const c = &m.w.config;
-    var st = try State.initFormat(a, &d, &m.w, capacity, false);
+    const c = &w.config;
+    var st = try State.initFormat(a, &d, w, capacity, false);
     defer st.deinit();
     for (H.bytes(st.arena.buf.ptr, st.arena.buf.len), 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
     var pool = try pages.Pool.init(a, &d, 64 << 20, false);
@@ -235,13 +274,13 @@ fn roundTrip(at: u32) !void {
     var back: [image.Words.count]u64 = undefined;
     const in: image.Copy = .{ .d = &d, .pool = &pool, .lease = &blank, .segs = segs.items, .words = &back };
     try in.run(0, img, false);
-    const w = try image.Words.decode(back, at, 2, .unsplit);
-    try expectEqual(mtp, w.mtp_len);
-    try expectEqual(@as(u64, 0b10), w.cur);
+    const read = try image.Words.decode(back, at, 2, .unsplit);
+    try expectEqual(mtp, read.mtp_len);
+    try expectEqual(@as(u64, 0b10), read.cur);
     try expectError(error.DiskWords, image.Words.decode(back, at + 2048, 2, .unsplit));
-    var fresh = try State.initFormat(a, &d, &m.w, capacity, false);
+    var fresh = try State.initFormat(a, &d, w, capacity, false);
     defer fresh.deinit();
-    const into = try Plan.init(&fresh, c, at, w.mtp_len, 0);
+    const into = try Plan.init(&fresh, c, at, read.mtp_len, 0);
     try expectEqual(plan.len, into.len);
     try pool.move(stream, &blank, &into, false);
     for (plan.parts[0..plan.count], into.parts[0..into.count]) |x, y| {
@@ -492,12 +531,14 @@ test "GLM disk image: resident snapshot segments equal materialized image bytes 
     try m.init();
     var d = H.driver();
     const a = std.testing.allocator;
-    const c = &m.w.config;
+    var four: Four = undefined;
+    try four.init();
     var pool = try pages.Pool.init(a, &d, 128 << 20, false);
     defer pool.deinit();
-    for ([_]bool{ false, true }) |kv8| {
+    for ([_]*weights.Weights{ &m.w, &m.w, &four.w }, [_]bool{ false, true, false }) |w, kv8| {
+        const c = &w.config;
         for ([_]bool{ false, true }) |head| {
-            var st = try State.initFormat(a, &d, &m.w, capacity, kv8);
+            var st = try State.initFormat(a, &d, w, capacity, kv8);
             defer st.deinit();
             for (H.bytes(st.arena.buf.ptr, st.arena.buf.len), 0..) |*b, i| b.* = @truncate(i *% 53 +% 11);
             const at: u32 = 2048;

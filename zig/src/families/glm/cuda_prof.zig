@@ -3,8 +3,8 @@ const std = @import("std");
 const cuda = @import("cuda");
 pub const prompt_trace = @import("cuda_prompt_trace.zig");
 
-pub const Section = enum { gate, embed, kda, mla, gather_a, dense, router, routed, shared, gather_b, head, draw, mtp, commit, project, attend };
-const names = [_][]const u8{ "gate", "embed", "kda", "mla", "gather_a", "dense", "router", "routed", "shared", "gather_b", "head", "draw", "mtp", "commit", "project", "attend" };
+pub const Section = enum { gate, embed, kda, mla, gather_a, dense, router, routed, shared, gather_b, head, draw, mtp, commit, project, attend, pick, fetch, count, swap };
+const names = [_][]const u8{ "gate", "embed", "kda", "mla", "gather_a", "dense", "router", "routed", "shared", "gather_b", "head", "draw", "mtp", "commit", "project", "attend", "pick", "fetch", "count", "swap" };
 pub const max_marks = 1024; // GLM-5.4: six a layer run, 106 runs
 
 pub const Prof = struct {

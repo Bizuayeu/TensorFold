@@ -7,6 +7,7 @@ pub const Field = enum {
     keep_seqs,
     kept_slot,
     kv8,
+    kv4,
     pages,
     kv_split,
     prompt_fixed_k,

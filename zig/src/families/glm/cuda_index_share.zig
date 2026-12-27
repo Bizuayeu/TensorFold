@@ -95,6 +95,7 @@ var said = false;
 pub fn share(f: *const fw.Forward, r: fw.Rank, l: dsa_block.Layer, di: usize, pre: []Pre) !void {
     @memset(pre, .{});
     const set = f.set();
+    if (set.kv4 != null) return; // 8-bit keys and their turned queries score a stream at a time
     const b = r.b;
     const ix = l.index;
     const g = ix.geom;

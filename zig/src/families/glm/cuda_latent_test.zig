@@ -29,6 +29,15 @@ fn sizes(id: usize) []const u8 {
         ids.rmsnorm_512, ids.rmsnorm_1536 => "88888844",
         ids.bmm_tile => "888888844",
         mm_ids.prompt => "88888844444",
+        kv4_ids.write => "888888",
+        kv4_ids.round => "88",
+        kv4_ids.chunks => "888888888884488",
+        kv4_ids.key => "888884",
+        kv4_ids.query => "8848",
+        kv4_ids.scores => "888888888448488",
+        kv4_ids.window => "8488",
+        ops_ids.loop_tokens => "88488488",
+        ids.scores => "8888888844848844", // its first 16
         ops_ids.dsa_tokens => "88488884",
         else => "",
     };
@@ -101,6 +110,8 @@ const ids = struct {
     const chunks_16_fp8_paged_skip = fieldId("chunks_16_fp8_paged_skip");
     const chunks_32_fp8_paged_skip = fieldId("chunks_32_fp8_paged_skip");
     const chunks_32_fp8_paged_fused = fieldId("chunks_32_fp8_paged_fused");
+    const scores = fieldId("scores");
+    const pool_keys = fieldId("pool_keys");
 };
 const mla_ids = struct {
     const chunks = 201;
@@ -110,9 +121,19 @@ const mla_ids = struct {
 };
 const ops_ids = struct {
     const dsa_tokens = 301;
+    const loop_tokens = 303;
 };
 const mm_ids = struct {
     const prompt = 401;
+};
+const kv4_ids = struct {
+    const write = 501;
+    const round = 502;
+    const chunks = 503;
+    const key = 504;
+    const query = 505;
+    const scores = 506;
+    const window = 507;
 };
 const mla_fields = .{ "chunks_fn", "chunks_split_fn", "merge_part_fn", "absorb_q_fn", "absorb_q_192_fn", "expand_v_fn", "rope_fn", "gate_fn" };
 
@@ -123,7 +144,8 @@ fn fieldId(comptime name: []const u8) usize {
 
 const Ops = struct {
     fn function(out: *cuda.abi.Function, _: cuda.abi.Module, name: [*:0]const u8) callconv(.c) c_int {
-        out.* = @ptrFromInt(if (std.mem.eql(u8, std.mem.span(name), "tf_glm_dsa_tokens")) @as(usize, ops_ids.dsa_tokens) else 302);
+        const s = std.mem.span(name);
+        out.* = @ptrFromInt(if (std.mem.eql(u8, s, "tf_glm_dsa_tokens")) @as(usize, ops_ids.dsa_tokens) else if (std.mem.eql(u8, s, "tf_glm_loop_tokens")) @as(usize, ops_ids.loop_tokens) else 302);
         return 0;
     }
 };
@@ -132,6 +154,7 @@ const Fakes = struct {
     d: cuda.Driver,
     ks: glue.Kernels,
     m: cuda.mla.Mla,
+    k4: @import("cuda_kv4.zig").Kernels,
 
     fn init(f: *Fakes) void {
         f.d = undefined;
@@ -141,6 +164,7 @@ const Fakes = struct {
         inline for (@typeInfo(glue.Kernels).@"struct".field_names, 1..) |name, i| @field(f.ks, name) = .{ .d = &f.d, .handle = @ptrFromInt(i) };
         f.m = undefined;
         inline for (mla_fields, 201..) |name, i| @field(f.m, name) = .{ .d = &f.d, .handle = @ptrFromInt(i) };
+        inline for (.{ "write_fn", "round_fn", "chunks_fn", "key_fn", "query_fn", "scores_fn", "window_fn" }, 501..) |name, i| @field(f.k4, name) = .{ .d = &f.d, .handle = @ptrFromInt(i) };
         Launch.n = 0;
     }
 
@@ -414,6 +438,159 @@ test "GLM DSA block: a shared batch's keys-only rows from r0 land as the same ro
             w[1] = if (full) Launch.of(mla_ids.rope, &got)[0] else w[0];
         }
         try t.expectEqual(wrote[0], wrote[1]);
+    }
+}
+
+const config = @import("config.zig");
+const kv4_ps: u64 = 512 * (79 * 360 + 23 * 256) / 23_040 * 23_040 + 23_040; // a page: 79 caches' 4-bit rows, 23 with bf16 index keys
+
+test "GLM KV4: every path of the block writes and reads 4-bit rows, and no bf16 row" {
+    var l = layer(true);
+    const c: dsa.Caches = .{ .lc = 0x800_0000, .ik = 0x810_0000, .ig = 0x820_0000, .pk = 0x830_0000, .pk_rows = 4098, .pt = 0x840_0000, .ps = kv4_ps, .kv4 = true };
+    const s = scratch();
+    for ([_]enum { dense, sparse, last, commit, keys }{ .dense, .sparse, .last, .commit, .keys }) |path| {
+        var f: Fakes = undefined;
+        f.init();
+        const k: dsa.Kernels = .{ .set = .{ .glue = &f.ks, .mla = &f.m, .kv4 = &f.k4 }, .ops = .{ .d = &f.d, .handle = null } };
+        l.dense_limit = if (path == .dense) 4096 else 1;
+        const at: usize = if (path == .dense) 5 else 4096;
+        switch (path) {
+            .dense, .sparse => try dsa.attend(k, f.stream(), l, c, s, 2, 3, 0x850_0000, at, 1, 3),
+            .last => try dsa.blockLastRow(k, f.stream(), l, c, s, 0xa00_0000, l.dims, 3, 0x850_0000, at, 1, 0xb00_0000),
+            .commit => try dsa.commit(k, f.stream(), l, c, s, 0xa00_0000, l.dims, 3, 0x850_0000, at),
+            .keys => try dsa.writeKeysAt(k, f.stream(), l, c, s, 2, 3, 0x850_0000),
+        }
+        var got: [8]Seen = undefined;
+        for ([_]usize{ ids.lat_write, mla_ids.chunks, ids.chunks_16, ids.chunks_32 }) |other| try t.expectEqual(@as(usize, 0), Launch.of(other, &got).len);
+        const r0: u64 = if (path == .last or path == .commit) 0 else 2;
+        const wrote = Launch.of(kv4_ids.write, &got);
+        try t.expectEqual(@as(usize, 1), wrote.len);
+        try t.expectEqual([3]u32{ 3, 1, 1 }, wrote[0].grid);
+        try t.expectEqualSlices(u64, &.{ s.lat + r0 * 576 * 2, 576, c.lc, 0x850_0000, c.pt, c.ps }, wrote[0].args[0..6]);
+        const reads = Launch.of(kv4_ids.chunks, &got);
+        try t.expectEqual(@as(usize, if (path == .commit or path == .keys) 0 else 1), reads.len);
+        for (reads) |r| {
+            try t.expectEqual(c.lc, r.args[1]);
+            try t.expectEqualSlices(u64, &.{ @intFromBool(path != .dense), c.pt, c.ps }, r.args[12..15]);
+        }
+        const lists = Launch.of(ops_ids.dsa_tokens, &got);
+        if (lists.len > 0) try t.expectEqual(kv4_ps / 360, lists[0].args[6]); // a token is a row of the pages
+        try t.expectEqual(@as(usize, 0), Launch.of(kv4_ids.round, &got).len);
+    }
+}
+
+test "GLM KV4: rounding alone keeps bf16 rows, each rounded once after its key is roped and before its write" {
+    var f: Fakes = undefined;
+    f.init();
+    const l = layer(true);
+    const s = scratch();
+    const k: dsa.Kernels = .{ .set = .{ .glue = &f.ks, .mla = &f.m, .kv4 = &f.k4, .kv4_round = true }, .ops = .{ .d = &f.d, .handle = null } };
+    const c: dsa.Caches = .{ .lc = 0x800_0000, .ik = 0x810_0000, .ig = 0x820_0000, .pk = 0x830_0000, .pk_rows = 4098, .pt = 0x840_0000, .ps = full_ps };
+    try dsa.attend(k, f.stream(), l, c, s, 2, 3, 0x850_0000, 5, 1, 3);
+    try t.expectEqual(@as(usize, mla_ids.rope), Launch.seen[0].id);
+    try t.expectEqual(@as(usize, kv4_ids.round), Launch.seen[1].id);
+    try t.expectEqualSlices(u64, &.{ s.lat + 2 * 576 * 2, 576 }, Launch.seen[1].args[0..2]);
+    try t.expectEqual([3]u32{ 3, 1, 1 }, Launch.seen[1].grid);
+    try t.expectEqual(@as(usize, ids.lat_write), Launch.seen[2].id);
+    var got: [8]Seen = undefined;
+    try t.expectEqual(@as(usize, 1), Launch.of(mla_ids.chunks, &got).len);
+    try t.expectEqual(@as(usize, 0), Launch.of(kv4_ids.chunks, &got).len);
+    Launch.n = 0;
+    try @import("cuda_loop.zig").writeOwn(k.set, f.stream(), l, c, s, 0x850_0000, 3); // a looped layer's second cycle: its own rows stay bf16
+    try t.expectEqual(@as(usize, 2), Launch.n);
+    for ([_]usize{ mla_ids.rope, ids.lat_write }, Launch.seen[0..2]) |id, x| try t.expectEqual(id, x.id);
+}
+
+test "GLM KV4: a looped layer's second cycle attends the stored rows' picks and its own bf16 window as chunks of one softmax" {
+    var f: Fakes = undefined;
+    f.init();
+    const l = layer(true);
+    const s = scratch();
+    const k: dsa.Kernels = .{ .set = .{ .glue = &f.ks, .mla = &f.m, .kv4 = &f.k4 }, .ops = .{ .d = &f.d, .handle = null } };
+    const loop = @import("cuda_loop.zig");
+    var lists: loop.Lists = .{ .picks = 0x900_0000, .picked = 0x910_0000, .w = 2048, .pos = 0x850_0000, .shift = -77, .window = 128, .tokens = s.tokens, .counts = s.counts };
+    const first: dsa.Caches = .{ .lc = 0x800_0000, .ik = 0, .ig = 0, .pk = 0, .pk_rows = 0, .kv4 = true };
+    try loop.attendApart(k, f.stream(), l, first, 0xa00_0000, lists, 0xb00_0000, s, 3);
+    try t.expectEqual(@as(usize, 5), Launch.n);
+    for ([_]usize{ ops_ids.loop_tokens, kv4_ids.window, kv4_ids.chunks, mla_ids.chunks, ids.merge }, Launch.seen[0..5]) |id, x| try t.expectEqual(id, x.id);
+    const own = s.tokens + 3 * 2048 * 4; // past the stored rows' lists
+    const at: u64 = 4 * 3 * 22 * 4; // four chunks of fp32 a row and head
+    try t.expectEqualSlices(u64, &.{ 0x900_0000, 0x910_0000, 2048, 0x850_0000, @bitCast(@as(i64, -77)), 0, s.tokens, s.counts }, Launch.seen[0].args[0..8]);
+    try t.expectEqualSlices(u64, &.{ 0x850_0000, 128, own, 0xb00_0000 }, Launch.seen[1].args[0..4]);
+    const scale: u64 = @as(u32, @bitCast(l.scale()));
+    try t.expectEqualSlices(u64, &.{ s.qa, 0x800_0000, 0, s.tokens, s.counts, s.partials.po, s.partials.pm, s.partials.pl, 3, 22, 2048, scale, 1, 0, 0 }, Launch.seen[2].args[0..15]);
+    try t.expectEqualSlices(u64, &.{ s.qa, 0xa00_0000, 0, own, 0xb00_0000, s.partials.po + at * 512, s.partials.pm + at, s.partials.pl + at, 3, 22, 128, scale, 1, 0, 0 }, Launch.seen[3].args[0..15]);
+    try t.expect(Launch.seen[2].grid[2] == 4 and Launch.seen[3].grid[2] == 1);
+    try t.expectEqualSlices(u64, &.{ s.partials.po, s.partials.pm, s.partials.pl, s.ol, s.counts, 3, 22, 5, 1 }, Launch.seen[4].args[0..9]);
+    lists.window = 513; // past one chunk
+    try t.expectError(error.BadWindow, loop.attendApart(k, f.stream(), l, first, 0xa00_0000, lists, 0xb00_0000, s, 3));
+}
+
+test "GLM KV4: a page holds whole 4-bit rows and 16-byte index keys; without its kernels or its width nothing launches" {
+    const kv4 = @import("cuda_kv4.zig");
+    var c: config.Config = .{ .rope = 64, .kpool = 1, .kv4 = true };
+    const sh = state.Shape.of(&c, 79);
+    try t.expectEqual(@as(usize, 512 * 360), sh.latentBytes());
+    try t.expectEqual(@as(usize, 512 * 132), sh.pkBytes()); // an index key: 128 codes and a scale
+    try t.expectEqual(@as(u64, 0), sh.pageBytes() % 360);
+    try t.expectEqual(@as(u64, 0), sh.pageBytes() % 16);
+    try t.expect(sh.pageBytes() >= sh.cacheAt(79) and sh.pageBytes() - sh.cacheAt(79) < 23_040);
+    try t.expectEqual(@as(u32, 360), c.latentRowBytes(false));
+    try t.expectEqual(@as(u32, 132), c.pooledRowBytes());
+    const shown = state.mtpKv(1000, &c, false);
+    try t.expect(shown.bytes == 360_000 and shown.dtype == .fp4_fp8);
+    c.kv4 = false;
+    try t.expectEqual(@as(u64, 1_152_000), state.mtpKv(1000, &c, false).bytes);
+    try t.expectEqual(@as(u32, 1152), c.latentRowBytes(false));
+    try t.expectEqual(@as(u32, 256), c.pooledRowBytes());
+    var f: Fakes = undefined;
+    f.init();
+    const none: dsa.Kernels = .{ .set = .{ .glue = &f.ks, .mla = &f.m }, .ops = .{ .d = &f.d, .handle = null } };
+    const caches: dsa.Caches = .{ .lc = 0x800_0000, .ik = 0x810_0000, .ig = 0x820_0000, .pk = 0x830_0000, .pk_rows = 4098, .kv4 = true };
+    try t.expectError(error.NoKv4Kernels, dsa.attend(none, f.stream(), layer(true), caches, scratch(), 0, 3, 0x850_0000, 5, 1, 3));
+    try kv4.admit(&c, .{});
+    try t.expect(!c.kv4);
+    try kv4.admit(&c, .{ .kv4_round = true });
+    try t.expect(!c.kv4); // the rows stay bf16
+    try kv4.admit(&c, .{ .kv4 = true });
+    try t.expect(c.kv4);
+    for ([_]@import("cuda_ranks.zig").Settings{ .{ .kv4 = true, .kv4_round = true }, .{ .kv4 = true, .kv8 = true }, .{ .kv4 = true, .kv_host = 1 }, .{ .kv4 = true, .graphs = true } }) |s|
+        try t.expectError(error.Kv4Alone, kv4.admit(&c, s));
+    var flash: config.Config = .{};
+    try t.expectError(error.Kv4NeedsRopedRows, kv4.admit(&flash, .{ .kv4 = true }));
+}
+
+test "GLM KV4: index keys are stored and scored in 8 bits, or in bf16 with their values, over queries turned once" {
+    for ([_]bool{ true, false }) |four| {
+        var f: Fakes = undefined;
+        f.init();
+        var l = layer(true);
+        l.dense_limit = 2048;
+        l.index.geom.rope = 64;
+        l.index.geom.inv = 0x14_0000;
+        const s = scratch();
+        const k: dsa.Kernels = .{ .set = .{ .glue = &f.ks, .mla = &f.m, .kv4 = &f.k4, .kv4_round = !four }, .ops = .{ .d = &f.d, .handle = null } };
+        const c: dsa.Caches = .{ .lc = 0x800_0000, .ik = 0x810_0000, .ig = 0x820_0000, .pk = 0x830_0000, .pk_rows = 8194, .pt = 0x840_0000, .ps = if (four) kv4_ps else full_ps, .kv4 = four };
+        try dsa.attend(k, f.stream(), l, c, s, 2, 3, 0x850_0000, 5000, 1, 3);
+        var got: [8]Seen = undefined;
+        const wrote = Launch.of(kv4_ids.key, &got);
+        try t.expectEqual(@as(usize, 1), wrote.len);
+        try t.expectEqualSlices(u64, &.{ c.ik, c.pk, 0x850_0000, c.pt, c.ps, @intFromBool(!four) }, wrote[0].args[0..6]);
+        try t.expectEqual([3]u32{ 3, 1, 1 }, wrote[0].grid);
+        try t.expectEqual(@as(usize, 0), Launch.of(ids.pool_keys, &got).len);
+        const turned = Launch.of(kv4_ids.query, &got);
+        try t.expectEqual(@as(usize, 1), turned.len);
+        try t.expectEqualSlices(u64, &.{ s.qi + 2 * 32 * 128 * 2, 0x850_0000, 64, l.index.geom.inv }, turned[0].args[0..4]);
+        try t.expectEqual([3]u32{ 3, 32, 1 }, turned[0].grid);
+        const scored = Launch.of(kv4_ids.scores, &got);
+        try t.expectEqual(@as(usize, @intFromBool(four)), scored.len);
+        if (four) {
+            try t.expectEqual([3]u32{ 1, 79, 1 }, scored[0].grid); // 8 rows a block, 5,002 keys in tiles of 64
+            try t.expectEqualSlices(u64, &.{ c.pt, c.ps }, scored[0].args[13..15]);
+        }
+        const plain = Launch.of(ids.scores, &got);
+        try t.expectEqual(@as(usize, @intFromBool(!four)), plain.len);
+        if (!four) try t.expectEqual(@as(u64, 0), plain[0].args[15]); // the queries are roped already
     }
 }
 

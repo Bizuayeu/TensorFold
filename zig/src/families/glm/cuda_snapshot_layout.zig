@@ -92,9 +92,8 @@ pub const Plan = struct {
     }
 
     fn latentPart(st: *const State, c: *const Config, at: usize, part: Part) bool {
-        const s = Shape.of(c, st.caches.len + 1);
         for (st.caches) |x| {
-            const latent_len = at * s.row * @as(usize, if (x.ls == 0) 2 else 1);
+            const latent_len = at * @as(usize, c.latentRowBytes(x.ls != 0));
             if (part.live == x.lc and part.len + part.from == latent_len) return true;
             if (x.ls != 0 and part.live == x.ls and part.len == at * @sizeOf(f32)) return true;
         }
@@ -133,10 +132,10 @@ pub const Plan = struct {
 
     fn rows(p: *Plan, st: *const State, c: *const Config, x: cache.Caches, j: usize, at: usize) !void {
         const s = Shape.ofFormat(c, st.caches.len + 1, x.ls != 0);
-        const latent_row = s.row * @as(usize, if (x.ls == 0) 2 else 1);
+        const latent_row: usize = c.latentRowBytes(x.ls != 0);
         const latent = try std.math.mul(usize, at, latent_row);
         const ring = if (x.pk_rows == 0) 0 else try std.math.mul(usize, @min(at, st.ring_rows), st.ring_row); // shared: none
-        const pooled = try std.math.mul(usize, @min(at / s.pool + 2, x.pk_rows), s.i_dim * 2);
+        const pooled = try std.math.mul(usize, @min(at / s.pool + 2, x.pk_rows), s.keyRow());
         try p.addCache(st, x, x.lc, latent, page_rows * latent_row, x.ps);
         // E4M3 scales: beside the codes in the arena, or on pages a part's 512 after its codes
         if (x.ls != 0) try p.addCache(st, x, x.ls, try std.math.mul(usize, at, @sizeOf(f32)), page_rows * @sizeOf(f32), x.ps);

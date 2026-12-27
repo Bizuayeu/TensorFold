@@ -4,23 +4,31 @@ const cuda = @import("cuda");
 const check = @import("check.zig");
 const Gpu = check.Gpu;
 
-/// A dense prompt, one past the indexer's 2,048 keys, and one past a prompt chunk.
-const lengths = [_]usize{ 500, 2330, 5000 };
+/// Prompts: dense, past the indexer's 2,048 keys, past a chunk, long; an odd one's windows gather picks alone.
+const lengths = [_]usize{ 500, 2020, 2331, 5000, 7001 };
 const windows = 16;
 const rows = 4;
 
 /// What one checkpoint gives: each prompt's first token and two drafts, then every verify row's bf16 logits.
-const Run = struct { heads: [lengths.len][3]u32, logits: []u16, vocab: usize };
+pub const Run = struct { heads: [lengths.len][3]u32, logits: []u16, vocab: usize };
 
-fn one(gpu: Gpu, a: std.mem.Allocator, lib: *const cuda.nccl.Library, checkpoint: []const u8) !Run {
+/// `rows`: the latent rows' form, over what the environment sets.
+pub fn one(gpu: Gpu, a: std.mem.Allocator, lib: *const cuda.nccl.Library, checkpoint: []const u8, rows4: struct { kv4: bool = false, kv4_round: bool = false, embed_file: bool = false, kv_ranks: bool = false, loop_apart: bool = false, kvt: bool = false, step: usize = rows }) !Run {
     const glm = @import("glm_cuda");
     const comm = try @import("glm_lanes_tests.zig").openComm(gpu, lib, 0, 1, "");
     defer _ = lib.api.ncclCommDestroy(comm);
     var problem: []const u8 = "";
-    const set = glm.ranks.Settings.read(&glm.ranks.environment, &problem) catch |err| {
+    var set = glm.ranks.Settings.read(&glm.ranks.environment, &problem) catch |err| {
         std.debug.print("REFUSE {s}\n", .{problem});
         return err;
     };
+    set.kv4 = rows4.kv4;
+    set.kvt = rows4.kvt;
+    set.kv4_round = rows4.kv4_round;
+    set.embed_file = rows4.embed_file;
+    set.kv_ranks = rows4.kv_ranks;
+    set.kv_ranks_poison = rows4.kv_ranks;
+    set.loop_apart = rows4.loop_apart;
     const capacity = 8256;
     const e = try glm.engine.Engine.init(gpu.gpa, gpu.io, gpu.d, gpu.ctx, checkpoint, lib, comm, 0, 1, .{ .capacity = capacity, .mtp = true, .settings = set });
     defer e.deinit();
@@ -43,11 +51,16 @@ fn one(gpu: Gpu, a: std.mem.Allocator, lib: *const cuda.nccl.Library, checkpoint
             var win: [rows]u32 = undefined;
             for (&win, 0..) |*u, r| u.* = @intCast(100 + (w * 1009 + r * 13 + i * 7) % 5000);
             var picks: [rows]u32 = undefined;
-            try x.verify(&win, &picks, 0);
             const at = (i * windows + w) * rows * V;
-            try cuda.memory.download(gpu.d, e.bd.logits, std.mem.sliceAsBytes(out.logits[at..][0 .. rows * V]));
+            var r: usize = 0;
+            while (r < rows) : (r += rows4.step) { // each window's rows kept, so the next reads them
+                try x.verify(win[r..][0..rows4.step], picks[r..][0..rows4.step], 0);
+                try cuda.memory.download(gpu.d, e.bd.logits, std.mem.sliceAsBytes(out.logits[at + r * V ..][0 .. rows4.step * V]));
+                try x.keep(rows4.step);
+            }
         }
     }
+    if (e.bd.kv_ranks) |*room| if (room.picks) |*picks| try check.expect(picks.runs > 0, "no exchange brought several layers' rows", .{});
     return out;
 }
 
@@ -61,10 +74,14 @@ pub fn run(gpu: Gpu, first: []const u8, second: []const u8) !void {
     const a = arena.allocator();
     var lib = try cuda.nccl.Library.open();
     defer lib.close();
-    const p = try one(gpu, a, &lib, first);
-    const q = try one(gpu, a, &lib, second);
+    _ = try compare("twin", try one(gpu, a, &lib, first, .{}), try one(gpu, a, &lib, second, .{}));
+}
+
+/// How far two runs' logits stand apart, a line a prompt length; their mean.
+pub fn compare(what: []const u8, p: Run, q: Run) !f64 {
     try check.expect(p.vocab == q.vocab, "vocabularies {d} and {d}", .{ p.vocab, q.vocab });
     const V = p.vocab;
+    var mean_apart: f64 = 0;
     for (lengths, 0..) |len, i| {
         var same: usize = 0;
         var worst: f64 = 0;
@@ -90,7 +107,9 @@ pub fn run(gpu: Gpu, first: []const u8, second: []const u8) !void {
             worst = @max(worst, apart);
             sum += apart;
         }
-        std.debug.print("twin: prompt {d}: logits apart {e:.3} of their spread on average, {e:.3} at worst; top token the same on {d} of {d} rows; first token and drafts {any} / {any}\n", .{ len, sum / (windows * rows), worst, same, windows * rows, p.heads[i], q.heads[i] });
+        mean_apart += sum / (lengths.len * windows * rows);
+        std.debug.print("{s}: prompt {d}: logits apart {e:.3} of their spread on average, {e:.3} at worst; top token the same on {d} of {d} rows; first token and drafts {any} / {any}\n", .{ what, len, sum / (windows * rows), worst, same, windows * rows, p.heads[i], q.heads[i] });
     }
-    std.debug.print("twin: done, {d} rows of {d} logits\n", .{ lengths.len * windows * rows, V });
+    std.debug.print("{s}: done, {d} rows of {d} logits, {e:.3} apart on average\n", .{ what, lengths.len * windows * rows, V, mean_apart });
+    return mean_apart;
 }

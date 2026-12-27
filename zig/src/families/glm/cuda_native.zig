@@ -388,7 +388,7 @@ fn finishRank(a: OpenArgs) !Loaded {
         l.snap_bytes = pages_mod.shareSlot(own.e);
     };
     var facts = own.lanes.factsWithCopies(own.copies);
-    facts.draft_kv = if (own.e.drafter != null) .{ .bytes = dflash.ring_bytes, .dtype = .bf16 } else if (own.e.mtp) @import("cuda_state.zig").mtpKv(own.e.capacity, own.e.w.config.latentRow(), own.e.settings.kv8) else null;
+    facts.draft_kv = if (own.e.drafter != null) .{ .bytes = dflash.ring_bytes, .dtype = .bf16 } else if (own.e.mtp) @import("cuda_state.zig").mtpKv(own.e.capacity, &own.e.w.config, own.e.settings.kv8) else null;
     return .{
         .draft_kind = if (own.e.drafter != null) "DFlash2" else null,
         .backend = @import("cuda_prompt_cuts.zig").declared(own.lanes.backend(), own.e.c.dsa),

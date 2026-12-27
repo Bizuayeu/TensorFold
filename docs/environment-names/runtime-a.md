@@ -183,6 +183,7 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_GLM_DSA_COLUMNS` | release, tool, test | other |
 | `TF_GLM_DSCORES` | release, tool, test | other |
 | `TF_GLM_DSEL` | release, tool, test | other |
+| `TF_GLM_EMBED_FILE` | release, tool, test | other |
 | `TF_GLM_EXPERT_FORM` | release, tool, test | other |
 | `TF_GLM_GATHER_POST` | release, tool, test | other |
 | `TF_GLM_GRAPHS` | release, tool, test | other |
@@ -197,10 +198,13 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_GLM_KEEP_SEQS` | release, tool, test | other |
 | `TF_GLM_KEPT_SLOT` | release, tool, test | other |
 | `TF_GLM_KEYED_DRAFTS` | release, tool, test | other |
+| `TF_GLM_KV4` | release, tool, test | other |
+| `TF_GLM_KV4_ROUND` | release, tool, test | other |
 | `TF_GLM_KV_HOST` | release, tool, test | other |
 | `TF_GLM_KV_HOST_GIB` | release, tool, test | other |
 | `TF_GLM_KV_HOST_SHARED` | release, tool, test | other |
 | `TF_GLM_KV_LIVE_HALF` | release, tool, test | other |
+| `TF_GLM_KV_RANKS` | release, tool, test | other |
 | `TF_GLM_KV_SHARE` | release, tool, test | other |
 | `TF_GLM_KV_SPLIT` | release, tool, test | other |
 | `TF_GLM_L2PF` | release, tool, test | other |

@@ -4,6 +4,7 @@
 #include <cuda_fp8.h>
 #include "common/reduce.cuh"
 #include "glm_router_mma.cuh"
+#include "kv_fp4.cuh"
 
 namespace glm_attn {
 
@@ -41,9 +42,18 @@ template <int HB, int RW = 0>
 constexpr int wide_smem() {
   return (HB * (LW + RW) + 2 * KT * (LW + RW) + HB * KT) * 2 + (HB * 4 + 2 * HB) * 4;
 }
+// The same over 4-bit rows: one tile of bf16 keys, two of stored rows, HS heads' q.
+template <int HB, int HS = HB>
+constexpr int wide4_smem() {
+  return wide_smem<HB, tf_kv_fp4::ROPE>() - (KT + HB - HS) * (LW + tf_kv_fp4::ROPE) * 2 + 2 * KT * tf_kv_fp4::ROW;
+}
 
-// RW roped columns follow latent; SPLIT pages by chunk; PAGED8 maps E4M3 codes+scales via page table pt (step pstep).
-template <int HB, bool FP8 = false, int RW = 0, bool SPLIT = false, bool PAGED8 = false>
+// A stored row's latent as kv_fp4.cuh has it; another form names its own widen<KW>(rows, kvs).
+struct Eights { static constexpr bool own = false; };
+
+// RW roped columns follow latent; SPLIT pages by chunk; PAGED8: E4M3 through page table pt; FP4: `lc`, kv_fp4.cuh rows.
+template <int HB, bool FP8 = false, int RW = 0, bool SPLIT = false, bool PAGED8 = false, bool FP4 = false,
+          class LAT = Eights, int TILES = CH / KT, int HS = HB>
 __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, const int* pos, const int* tok,
                             const int* cnt, float* po, float* pm, float* pl, int64_t rows, int64_t heads, int64_t w,
                             float scale, int sparse, const int* pt, int64_t pstep, const float* scales = nullptr,
@@ -52,13 +62,15 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
   static_assert(!(SPLIT && FP8), "a split cache holds BF16 rows");
   static_assert(!(PAGED8 && !FP8), "PAGED8 requires FP8");
   static_assert(!PAGED8 || CH == 512, "PAGED8 page index shift assumes 512-row pages");
+  static_assert(!FP4 || (RW == tf_kv_fp4::ROPE && !FP8 && !SPLIT), "a 4-bit row holds the latent and its roped key");
   constexpr int MT = HB / 16, KW = LW + RW;
   extern __shared__ __align__(16) unsigned char smem[];
   __nv_bfloat16* qs = reinterpret_cast<__nv_bfloat16*>(smem);
-  __nv_bfloat16* kvs = qs + HB * KW;
-  __nv_bfloat16* ps = kvs + 2 * KT * KW;
+  __nv_bfloat16* kvs = qs + HS * KW;  // heads past HS read what lies here, and are dropped with those past `heads`
+  __nv_bfloat16* ps = kvs + (FP4 ? 1 : 2) * KT * KW;
   float* red = reinterpret_cast<float*>(ps + HB * KT);
   float* stat = red + HB * 4;
+  unsigned char* raw4 = reinterpret_cast<unsigned char*>(stat + 2 * HB);
   const int t = threadIdx.x, lane = t & 31, warp = t >> 5, g = lane >> 2, q = lane & 3;
   const int kg = warp & 3, hh = warp >> 2;
   const int64_t r = blockIdx.x, h0 = (int64_t)blockIdx.y * HB, c = blockIdx.z;
@@ -77,10 +89,34 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
       scales8 = reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(scales) + page) - start;
     }
   }
+  const unsigned char* rows4 = reinterpret_cast<const unsigned char*>(lc);
+  if (FP4 && pt && !sparse && live) rows4 += (int64_t)pt[c] * pstep - start * tf_kv_fp4::ROW;
+  auto widen4 = [&](int tile) {  // the tile's stored rows, landed, as the bf16 tile
+    const unsigned char* rows = raw4 + (tile & 1) * KT * tf_kv_fp4::ROW;
+    uint4 v;
+    if constexpr (LAT::own) LAT::template widen<KW>(rows, kvs);
+    for (int idx = t; !LAT::own && idx < KT * (LW / 8); idx += blockDim.x) {
+      const int key = idx / (LW / 8), u = idx % (LW / 8);
+      tf_kv_fp4::get_latent(rows + key * tf_kv_fp4::ROW, u, &v.x);
+      *reinterpret_cast<uint4*>(kvs + wide<KW>(key, u)) = v;
+    }
+    for (int idx = t; idx < KT * (RW / 8); idx += blockDim.x) {
+      const int key = idx / (KW / 8 - LW / 8), u = idx % (KW / 8 - LW / 8);
+      tf_kv_fp4::get_rope(rows + key * tf_kv_fp4::ROW, u, &v.x);
+      *reinterpret_cast<uint4*>(kvs + wide<KW>(key, LW / 8 + u)) = v;
+    }
+  };
   auto load_kv = [&](int tile) {
     __nv_bfloat16* dst = kvs + (tile & 1) * KT * KW;
     const int64_t first = start + tile * KT;
-    for (int idx = t; idx < KT * (KW / 8); idx += blockDim.x) {
+    for (int idx = t; FP4 && idx < KT * (tf_kv_fp4::ROW / 8); idx += blockDim.x) {  // as stored; widen4 decodes
+      const int key = idx / (tf_kv_fp4::ROW / 8), u = idx % (tf_kv_fp4::ROW / 8);
+      const int64_t ki = first + key;
+      const bool ok = sparse ? ki < n : ki <= limit;
+      const int64_t src = ok ? (sparse ? (int64_t)tok[r * w + ki] : ki) : 0;
+      tf_common::cp8z(raw4 + ((tile & 1) * KT + key) * tf_kv_fp4::ROW + u * 8, rows4 + src * tf_kv_fp4::ROW + u * 8, ok);
+    }
+    for (int idx = t; !FP4 && idx < KT * (KW / 8); idx += blockDim.x) {
       const int key = idx / (KW / 8), u = idx % (KW / 8);
       const int64_t ki = first + key;
       const bool ok = sparse ? ki < n : ki <= limit;
@@ -116,9 +152,9 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
   for (int i = 0; i < MT; ++i)
     for (int j = 0; j < 8; ++j)
       for (int e = 0; e < 4; ++e) o[i][j][e] = 0.0f;
-  constexpr int tiles = CH / KT;
+  constexpr int tiles = TILES;
   if (live) {
-    for (int idx = t; idx < HB * (KW / 8); idx += blockDim.x) {
+    for (int idx = t; idx < HS * (KW / 8); idx += blockDim.x) {
       const int hd = idx / (KW / 8), u = idx % (KW / 8);
       const bool ok = h0 + hd < heads;
       cp16(qs + wide<KW>(hd, u), qa + (r * heads + (ok ? h0 + hd : 0)) * KW + u * 8, ok);
@@ -138,7 +174,13 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
         wait<0>();
     }
     __syncthreads();
-    const __nv_bfloat16* kv = kvs + (tile & 1) * KT * KW;
+    if constexpr (FP4) {
+      widen4(tile);
+      __syncthreads();
+      if (tile + 2 < tiles) load_kv(tile + 2);
+      commit();
+    }
+    const __nv_bfloat16* kv = kvs + (FP4 ? 0 : (tile & 1) * KT * KW);
     const int64_t first = start + tile * KT;
     float sc[4];
     if (hh < MT) {
@@ -219,8 +261,10 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
     __syncthreads();
     for (int i = 0; i < MT; ++i)
       for (int hf = 0; hf < 2; ++hf) l[i][hf] = __fmaf_rn(l[i][hf], alpha[i][hf], stat[HB + i * 16 + hf * 8 + g]);
-    if (tile + 2 < tiles) load_kv(tile + 2);
-    commit();
+    if constexpr (!FP4) {
+      if (tile + 2 < tiles) load_kv(tile + 2);
+      commit();
+    }
   }
   for (int i = 0; i < MT; ++i)
     for (int e = 0; e < 4; ++e) {

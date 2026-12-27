@@ -66,6 +66,11 @@ pub const Modules = struct {
     tfq5: ?cuda.tfq5.Kernels = null,
     tfq5_prefill: cuda.tfq5.PrefillKind = .fp16,
     tfq6: ?cuda.tfq6.Kernels = null, // a checkpoint with TFQ v6 experts (cuda_tfq6)
+    kv4: ?@import("cuda_kv4.zig").Kernels = null, // TF_GLM_KV4, TF_GLM_KV4_ROUND or loop_apart (the engine loads it)
+    loop_apart: bool = false, // GLM-5.4's second cycle attends its own rows in a chunk of their own (cuda_loop.attendApart)
+    kv4_round: bool = false,
+    kv_ranks: ?@import("cuda_kv_ranks.zig").Kernels = null, // TF_GLM_KV_RANKS (the engine loads it)
+    kv_ranks_poison: bool = false,
 
     /// `block32`: a csf0_v1 checkpoint's block 32 experts' image too (experts.wantsBlock32); `with_tfq6`: cuda_tfq6's.
     pub fn load(d: *const cuda.Driver, ctx: *const cuda.Context, block32: ?cuda.experts32.Values, roped: bool, with_tfq3: bool, with_tfq6: ?@import("cuda_tfq6.zig").Shape) !Modules {
@@ -104,6 +109,11 @@ pub const Modules = struct {
         m.tfq3 = null;
         m.tfq3_prompt = null;
         m.tfq5 = null;
+        m.kv4 = null;
+        m.loop_apart = false;
+        m.kv4_round = false;
+        m.kv_ranks = null;
+        m.kv_ranks_poison = false;
         m.tfq5_prefill = if ((try ctx.capability()) >= 89) .fp8 else .fp16;
         errdefer if (m.tfq3) |*x| x.unload();
         errdefer if (m.tfq5) |*x| x.unload();
@@ -162,6 +172,8 @@ pub const Modules = struct {
         if (m.dscore) |*x| x.unload();
         if (m.mla) |*x| x.unload();
         if (m.tfq6) |*x| x.unload();
+        if (m.kv4) |*x| x.unload();
+        if (m.kv_ranks) |*x| x.unload();
         if (m.tfq5) |*x| x.unload();
         if (m.tfq3) |*x| x.unload();
         if (m.mul1) |*r| r.deinit();
@@ -222,7 +234,7 @@ pub const Forward = struct {
         return if (f.ranks.len == 1 and !f.ranks[0].b.prefill) f.l2pf else null;
     }
     pub fn set(f: *const Forward) glue.Set {
-        return .{ .glue = &f.m.glue, .index = if (f.m.index) |*x| x else null, .mm = if (f.m.tiled) &f.m.mm else null, .packs = f.m.packs, .prompt = f.ranks[0].b.prefill, .linear = .{ .lane = &f.m.lane }, .copy_rows = f.m.copy_rows, .dsel = f.m.dsel, .dscore = if (f.m.dscore) |*x| x else null, .mla = if (f.m.mla) |*x| x else null, .mla_ovn = f.m.mla_ovn, .tfq3 = if (f.m.tfq3) |*x| x else null, .tfq3_grouped = f.m.tfq3_grouped, .tfq5 = if (f.m.tfq5) |*x| x else null, .tfq5_prefill = f.m.tfq5_prefill, .mul1 = if (f.m.mul1) |*r| r else null };
+        return .{ .glue = &f.m.glue, .index = if (f.m.index) |*x| x else null, .mm = if (f.m.tiled) &f.m.mm else null, .packs = f.m.packs, .prompt = f.ranks[0].b.prefill, .linear = .{ .lane = &f.m.lane }, .copy_rows = f.m.copy_rows, .dsel = f.m.dsel, .dscore = if (f.m.dscore) |*x| x else null, .mla = if (f.m.mla) |*x| x else null, .mla_ovn = f.m.mla_ovn, .tfq3 = if (f.m.tfq3) |*x| x else null, .tfq3_grouped = f.m.tfq3_grouped, .tfq5 = if (f.m.tfq5) |*x| x else null, .tfq5_prefill = f.m.tfq5_prefill, .kv4 = if (f.m.kv4) |*x| x else null, .kv4_round = f.m.kv4_round, .mul1 = if (f.m.mul1) |*r| r else null };
     }
     /// The layer sums' boundary (cuda_boundary.zig): every rank's fp32 partial into every gathered buffer.
     pub fn resolve(f: *const Forward, rows: usize) !void {
@@ -273,7 +285,7 @@ pub const Forward = struct {
                 if (b.prefill) st.cur[li] = 1 - cur; // a prompt chunk keeps every row: the layer commits now
             },
             .mla => |a| {
-                try dsa_block.body(.{ .set = f.set(), .ops = f.m.ops(), .prof = f.prof, .split = f.indexSplit(r), .columns = f.dsaColumns(r) }, f.stream, a, st.caches[di], b.dsa, b.normed, c.hidden, rows, st.pos_dev, st.pos, nch, b.part_rows);
+                try dsa_block.body(.{ .set = f.set(), .ops = f.m.ops(), .prof = f.prof, .split = f.indexSplit(r), .columns = f.dsaColumns(r), .ranks = try @import("cuda_kv_ranks.zig").of(f, r, di) }, f.stream, a, st.caches[di], b.dsa, b.normed, c.hidden, rows, st.pos_dev, st.pos, nch, b.part_rows);
                 if (out) |o| try dsa_block.fill(f.set(), f.stream, a, b.dsa, 0, rows, o);
             },
         }
@@ -460,6 +472,7 @@ pub const Forward = struct {
                 } else try f.shareTaps(f.stream, t, cut[0..pieces]);
             }
         } else if (c.loop.body > 0) try @import("cuda_loop.zig").whole(f, R) else try f.whole(R);
+        if (c.kvt) for (f.ranks) |r| try @import("cuda_kvt_ranks.zig").finish(f, r, R);
         if (!taps_finished) try f.finish(R, head);
         if (f.prof) |p| p.mark(f.stream, .head);
     }
@@ -553,7 +566,10 @@ pub const Forward = struct {
             try r.st.readyMtp(f.stream, n);
             if (device_id) |src| {
                 if (src != r.b.ids) try f.d.check(f.d.api.cuMemcpyDtoDAsync_v2(r.b.ids, src, 4, f.stream.handle), "cuMemcpyDtoDAsync");
-            } else try cuda.copy_source.enqueue(f.d, r.b.ids, std.mem.sliceAsBytes(ids), f.stream);
+            } else {
+                if (r.w.table) |*t| t.ahead(ids);
+                try cuda.copy_source.enqueue(f.d, r.b.ids, std.mem.sliceAsBytes(ids), f.stream);
+            }
             if (h != r.b.hin) try f.d.check(f.d.api.cuMemcpyDtoDAsync_v2(r.b.hin, h, n * D * 2, f.stream.handle), "cuMemcpyDtoDAsync");
             const m = r.w.mtp.?;
             const b = r.b;

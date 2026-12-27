@@ -30,6 +30,14 @@ pub const Settings = struct {
     pair_experts: bool = false, // TF_GLM_PAIR_EXPERTS=1: paired chunks share 128-pair NVFP4 routed-expert items (0: two 64-pair passes)
     prefill_overlap: bool = false, // TF_GLM_PREFILL_OVERLAP=1: overlap final-layer tap exchange with next-chunk prep
     index_split: u32 = 2048, // TF_GLM_INDEX_SPLIT: from this position on, rank 0 splits a prompt chunk's indexer rows (0: never)
+    kv4: bool = false, // TF_GLM_KV4=1: full GLM's latent rows in 4 bits (cuda_kv4.zig)
+    kv4_round: bool = false, // TF_GLM_KV4_ROUND=1: bf16 rows holding what 4-bit ones read back, to measure them
+    kvt: bool = false, // TF_GLM_KV4=tfq4.5: they are TFQ v6 turbo rows (cuda_kvt_ranks.zig)
+    kv_ranks: bool = false, // TF_GLM_KV_RANKS=1: one sequence's latent rows over the ranks (cuda_kv_ranks.zig)
+    kvt_rate: u8 = 0, // TF_GLM_KV4_ROUND=tfq4.5, tfq5 or tfq5.5: twice the bits, its rounding by TFQ v6 rows (cuda_kvt.zig)
+    loop_apart: bool = false, // the checks': GLM-5.4's second cycle as TF_GLM_KV4 and TF_GLM_KV_RANKS run it (no variable sets it)
+    kv_ranks_poison: bool = false, // the checks': NaN bytes under every gather of them (no variable sets it)
+    embed_file: bool = false, // TF_GLM_EMBED_FILE=1: the token table read from its file (cuda_embed_file.zig), each rank for itself
     dsa_columns: bool = false, // TF_GLM_DSA_COLUMNS=1: DSA output shards, Flash over two tiled ranks or full GLM over three
     heat: ?heat.Bands = null, // TF_HEAT_HIGH and TF_HEAT_LOW (upstream's names): a prompt chunk waits on every rank's hottest zone
     layers: u32 = 0, // TF_GLM_LAYERS: the first this many layers only, a thin model for one-GPU checks (0: all)
@@ -154,6 +162,16 @@ pub const Settings = struct {
         s.kept_slot = try keptSlot(get, problem);
         if (get("TF_GLM_PAIR_EXPERTS")) |v| try readFlag(v, &s.pair_experts, "TF_GLM_PAIR_EXPERTS: 0 or 1", problem);
         if (get("TF_GLM_PREFILL_OVERLAP")) |v| try readFlag(v, &s.prefill_overlap, "TF_GLM_PREFILL_OVERLAP: 0 or 1", problem);
+        if (get("TF_GLM_KV4")) |v| {
+            s.kvt = std.mem.eql(u8, v, "tfq4.5");
+            if (s.kvt) s.kv4 = true else try readFlag(v, &s.kv4, "TF_GLM_KV4: 0, 1 or tfq4.5", problem);
+        }
+        if (get("TF_GLM_KV4_ROUND")) |v| if (@import("cuda_kvt.zig").rateOf(v)) |rate| {
+            s.kv4_round = true;
+            s.kvt_rate = rate;
+        } else try readFlag(v, &s.kv4_round, "TF_GLM_KV4_ROUND: 0, 1, tfq4.5, tfq5 or tfq5.5", problem);
+        if (get("TF_GLM_KV_RANKS")) |v| try readFlag(v, &s.kv_ranks, "TF_GLM_KV_RANKS: 0 or 1", problem);
+        if (get("TF_GLM_EMBED_FILE")) |v| try readFlag(v, &s.embed_file, "TF_GLM_EMBED_FILE: 0 or 1", problem);
         if (get("TF_GLM_DSA_COLUMNS")) |v| try readFlag(v, &s.dsa_columns, "TF_GLM_DSA_COLUMNS: 0 or 1", problem);
         if (get("TF_GLM_OVERLAP_PIECES")) |v| {
             s.pieces = std.fmt.parseInt(u32, v, 10) catch 0;
@@ -295,10 +313,11 @@ pub fn toolPieces(s: *Settings, comptime get: *const fn ([:0]const u8) ?[]const 
 
 /// What every rank must agree on, as bytes the communicator carries.
 pub const Fingerprint = extern struct {
-    layout: u32 = 33, // this struct's version (32, plus kept_slot)
+    layout: u32 = 34, // this struct's version (33, plus kv4)
     world: u32,
     rank: u32,
     kv8: u32 = 0,
+    kv4: u32 = 0, // TF_GLM_KV4 (1) or TF_GLM_KV4_ROUND (2), and TF_GLM_KV_RANKS (4)
     pages: u32 = 0, // TF_KV_PAGES: the engine's own sequence is made on pages at init, so every rank pages alike
     kv_split: u32 = 0, // TF_GLM_KV_SPLIT: rank 0 books owner classes and every rank checks the ids it sends
     prompt_fixed_k: u32,
@@ -358,6 +377,7 @@ pub const Fingerprint = extern struct {
     ) Fingerprint {
         const f: Fingerprint = .{
             .kv8 = @intFromBool(s.kv8),
+            .kv4 = @as(u32, @intFromBool(s.kv4)) | @as(u32, @intFromBool(s.kv4_round)) << 1 | @as(u32, @intFromBool(s.kv_ranks)) << 2 | @as(u32, @intFromBool(s.kvt)) << 3 | @as(u32, s.kvt_rate) << 8,
             .pages = @intFromBool(s.pages),
             .kv_split = @intFromBool(s.kv_split),
             .world = @intCast(world),
@@ -410,7 +430,7 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
     for (all, 0..) |f, r| {
         if (f.layout != all[0].layout) return .{ .field = .layout, .rank = r };
         if (f.rank != r) return .{ .field = .rank, .rank = r };
-        const fields = .{ "kv8", "pages", "kv_split", "prompt_fixed_k", "world", "tiled", "dsa_columns", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "pair", "pair_experts", "prefill_overlap", "layers", "mtp", "mtp_chain", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "draft_split", "index_share", "dflash2_one_sync", "kv_host", "solo", "index_nan", "keep_seqs", "kept_slot", "l2pf", "shared_expert", "gather_post", "bits", "capacity", "heat_high", "heat_low", "kv_host_gib", "config", "program", "checkpoint", "prefill_trace" };
+        const fields = .{ "kv8", "kv4", "pages", "kv_split", "prompt_fixed_k", "world", "tiled", "dsa_columns", "split", "kda_wide", "kda_pad", "kv_live_half", "pieces", "pair", "pair_experts", "prefill_overlap", "layers", "mtp", "mtp_chain", "vision", "video_tokens", "max_images", "max_videos", "max_frames", "roce_multi", "roce_wide", "draft_split", "index_share", "dflash2_one_sync", "kv_host", "solo", "index_nan", "keep_seqs", "kept_slot", "l2pf", "shared_expert", "gather_post", "bits", "capacity", "heat_high", "heat_low", "kv_host_gib", "config", "program", "checkpoint", "prefill_trace" };
         inline for (fields) |name| {
             if (!std.mem.eql(u8, std.mem.asBytes(&@field(f, name)), std.mem.asBytes(&@field(all[0], name))))
                 return .{ .field = @field(Fingerprint.Field, name), .rank = r };
