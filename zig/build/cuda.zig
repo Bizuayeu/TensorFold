@@ -513,6 +513,7 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, build_options: *st
     const safety = b.step("test-kv-safety-host", "Actual native KV startup budget and paged constructors under allocation/completion faults");
     for ([_]*std.Build.Module{ native, mods.nemotron, mods.qwen35 }) |m| safety.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"kv safety:"} })).step);
     b.step("test-cache-capacity-host", "Startup cache capacity facts and warnings without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native, .filters = &.{"cache capacity:"} })).step);
+    b.step("test-ernie-cache-rules-host", "ERNIE 5.5's served prompt-cache rules: where raw and chat prompts keep states").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native, .filters = &.{"ernie cache rules:"} })).step);
     // MOSS-Image's stopped engine logs at err, which the test runner counts as a failure: this check runs it as an exe
     const moss_stopped = b.addExecutable(.{ .name = "moss-out-of-service-check", .root_module = b.createModule(.{
         .root_source_file = b.path("zig/src/native/moss_out_of_service_check.zig"),

@@ -28,6 +28,8 @@ pub const window_rows: u32 = model.window_rows;
 /// --drafter names the checkpoint's folder: its bundled DSpark draft (model.mtp.*), as Inkling 2's (#5346).
 pub const takes_drafter = true;
 pub const explains_open = true;
+/// TF_ERNIE55_SNAP_TAIL=1: a raw prompt keeps its state one token before its end, for a later prompt extending it.
+pub const snap_tail = "TF_ERNIE55_SNAP_TAIL";
 
 pub const Room = struct { ctx: *anyopaque, read: *const fn (*anyopaque) ?u64 };
 

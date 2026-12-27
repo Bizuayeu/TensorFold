@@ -337,3 +337,7 @@ test "request starts: a suffix anchor needs a planned in-memory Qwen tail" {
     try t.expect(!suffixAnchor(Family, &store));
     try t.expectEqual(@import("profile").Class.arithmetic, @import("profile").entry(.TF_QWEN35_CUDA_ANCHOR).class);
 }
+
+test {
+    _ = @import("cuda_ernie_cache_test.zig"); // ERNIE 5.5's served rules through storeRules
+}
