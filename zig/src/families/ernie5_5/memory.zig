@@ -11,6 +11,7 @@ const snap = @import("snap.zig");
 pub const load_env = "TF_ERNIE55_MEMORY";
 pub const dump_env = "TF_ERNIE55_MEMORY_DUMP";
 pub const alpha_env = "TF_ERNIE55_MEMORY_ALPHA";
+pub const merge_env = "TF_ERNIE55_MEMORY_MERGE";
 pub const layers_env = "TF_ERNIE55_MEMORY_LAYERS";
 pub const offset_env = "TF_ERNIE55_MEMORY_OFFSET";
 
@@ -46,7 +47,8 @@ pub const File = struct {
 /// from each row's position (none: the memory's count, as if the memory stood before the stream).
 /// cc-defer: fixed at startup for every stream; per-conversation memories (a load call, the cache key, a tp op) wait
 /// for stage 7.
-pub const Settings = struct { alpha: f32 = 1, layers: ?u64 = null, offset: ?u32 = null };
+pub const Settings = struct { alpha: f32 = 1, layers: ?u64 = null, offset: ?u32 = null, merge: Merge = .add };
+pub const Merge = enum(u8) { add, share };
 
 /// A loaded memory on the device: every DSA layer's rows ([layers][count][row bytes]), the file's sha256, and the
 /// branch's settings and work buffers (forward.MemBranch).
@@ -182,11 +184,29 @@ pub fn setting(name: [:0]const u8) !?[]const u8 {
 /// The branch's settings from the process (`on`: a memory is loaded; else any of them set is refused).
 pub fn settings(on: bool) !Settings {
     const env = @import("sys").environment;
+    return parseSettings(on, .{
+        .alpha = env.rawText(alpha_env),
+        .layers = env.rawText(layers_env),
+        .offset = env.rawText(offset_env),
+        .merge = env.rawText(merge_env),
+    });
+}
+
+const Raw = struct {
+    alpha: ?[]const u8 = null,
+    layers: ?[]const u8 = null,
+    offset: ?[]const u8 = null,
+    merge: ?[]const u8 = null,
+};
+
+fn parseSettings(on: bool, raw: Raw) !Settings {
+    const env = @import("sys").environment;
     var set: Settings = .{};
-    set.alpha = try env.read(f32, alpha_env, set.alpha);
-    set.offset = try env.read(?u32, offset_env, null);
+    set.alpha = try env.value(f32, alpha_env, raw.alpha, set.alpha);
+    set.offset = try env.value(?u32, offset_env, raw.offset, null);
+    set.merge = @fromBackingInt(@intCast(try env.value(u8, merge_env, raw.merge, @backingInt(set.merge))));
     // the setting's words are the release's DSA layers: bit i of its value names words[i]'s layer
-    if (try env.read(?u64, layers_env, null)) |picked| {
+    if (try env.value(?u64, layers_env, raw.layers, null)) |picked| {
         const words = env.rule(layers_env).words;
         var bits: u64 = 0;
         for (words, 0..) |w, i| if ((picked >> @intCast(i)) & 1 != 0) {
@@ -194,8 +214,8 @@ pub fn settings(on: bool) !Settings {
         };
         set.layers = bits;
     }
-    if (!on and (env.rawText(alpha_env) != null or env.rawText(offset_env) != null or set.layers != null)) {
-        std.log.err("{s}, {s} and {s} set a memory's branch: they need {s}", .{ alpha_env, layers_env, offset_env, load_env });
+    if (!on and (raw.alpha != null or raw.offset != null or set.layers != null or raw.merge != null)) {
+        if (!@import("builtin").is_test) std.log.err("{s}, {s}, {s} and {s} need {s}", .{ alpha_env, layers_env, offset_env, merge_env, load_env });
         return error.InvalidEnvironment;
     }
     return set;
@@ -210,6 +230,7 @@ pub fn digestWith(bytes: []const u8, set: Settings) [32]u8 {
     h.update(std.mem.asBytes(&set.alpha));
     h.update(std.mem.asBytes(&layers));
     h.update(std.mem.asBytes(&offset));
+    h.update(&.{@backingInt(set.merge)});
     var out: [32]u8 = undefined;
     h.final(&out);
     return out;
@@ -306,6 +327,29 @@ const test_file: File = .{
     .tokens = &.{ 10, 11, 12 },
     .rows = &test_rows,
 };
+
+test "memory merge defaults to add and accepts only add or share with a memory" {
+    const t = std.testing;
+    try t.expectEqual(Merge.add, (try parseSettings(true, .{})).merge);
+    try t.expectEqual(Merge.add, (try parseSettings(true, .{ .merge = "add" })).merge);
+    const shared = try parseSettings(true, .{ .merge = "share" });
+    try t.expectEqual(Merge.share, shared.merge);
+    try t.expectEqual(@as(f32, 1), shared.alpha);
+    try t.expectEqual(@as(f32, 0.5), (try parseSettings(true, .{ .merge = "share", .alpha = "0.5" })).alpha);
+    for ([_][]const u8{ "both", "", " ", "SHARE", "Add" }) |raw| {
+        try t.expectError(error.InvalidEnvironment, parseSettings(true, .{ .merge = raw }));
+    }
+    try t.expectEqual(Merge.add, (try parseSettings(false, .{})).merge);
+    for ([_][]const u8{ "add", "share" }) |raw| {
+        try t.expectError(error.InvalidEnvironment, parseSettings(false, .{ .merge = raw }));
+    }
+}
+
+test "memory rank digest includes the merge mode" {
+    const add = digestWith(&test_rows, .{});
+    const share = digestWith(&test_rows, .{ .merge = .share });
+    try std.testing.expect(!std.mem.eql(u8, &add, &share));
+}
 
 test "a memory file reads back as it was written" {
     const a = std.testing.allocator;

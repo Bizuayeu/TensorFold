@@ -136,7 +136,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         if (mem_file) |b| {
             try memory.load(gpa, &own.m, b, id, set);
             const x = own.m.mem.?;
-            std.log.info("ernie5_5: memory of {d} rows in {d} DSA layers loaded, sha256 {s}; its branch on layers 0x{x}, alpha {d}, q offset {d}", .{ x.count, x.layers, std.fmt.bytesToHex(x.digest, .lower), x.on, x.alpha, x.offset });
+            std.log.info("ernie5_5: memory of {d} rows in {d} DSA layers loaded, sha256 {s}; its branch on layers 0x{x}, alpha {d}, q offset {d}, merge {s}", .{ x.count, x.layers, std.fmt.bytesToHex(x.digest, .lower), x.on, x.alpha, x.offset, @tagName(set.merge) });
         }
         if (dump_dir) |d| own.m.dump = try memory.dumping(gpa, io, d, id);
     }
