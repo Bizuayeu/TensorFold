@@ -82,3 +82,4 @@ zig/src/families/flashnext/cuda_projection.zig	3468794cb7d2a02a3dff7c8b4b6095802
 zig/src/families/flashnext/cuda_projection_load.zig	bbaa6f2e0dd4a1c8ca153022302114154ede0de57c98f3ae5226d5745bb52ea1	0	#10656 block-FP8 mixer/shared-expert FP8G loader (unreachable until admission; existing paths unchanged)
 zig/kernels/cuda/nvfp4_experts.cu	97533adda83dad599b68651a0e1f9ff7ada70996376aeee91426fcd6f5e69626	0
 zig/kernels/cuda/glm_glue_rows.cuh	d3f6b5c4506cb9aa691ad1c5ca2a2a910359ddc35fd27becf65407cd36c83ac6	0	#11478: tf_glm_top1 orders bf16 logit words as integer keys (NaN never wins, signed zeros tie, lowest id on ties); returned logit read back, values unchanged
+zig/kernels/cuda/glm_ops.cu	b5cbcf632efb4e37dc20b754525a175971457ffc21b84d3f3b41fd8dc6e65a9c	0	GLM-5.4 loop (#11549): includes glm_loop.cuh, two kernels added, the others unchanged; not reviewed upstream yet
