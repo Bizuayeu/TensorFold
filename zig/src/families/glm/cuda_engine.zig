@@ -148,6 +148,7 @@ pub const Engine = struct {
             return err;
         };
         var c = try @import("config_dsa.zig").of(gpa, text);
+        try @import("cuda_kv_ranks.zig").admit(&c, o.settings);
         if (is_tfq3) c.enableTfqAlign();
         var stream = try cuda.Stream.init(d, false);
         errdefer stream.deinit();
@@ -184,6 +185,8 @@ pub const Engine = struct {
         const block32 = if (is_tfq3 or exl3.isExl3(gpa, text) or @import("cuda_admit.zig").plain(gpa, text)) null else try @import("cuda_experts.zig").wantsBlock32(gpa, text);
         var m = try fw.Modules.load(d, ctx, block32, c.rope != 0, is_tfq3);
         errdefer m.deinit();
+        if (c.kv_ranks) m.kv_ranks = try @import("cuda_kv_ranks.zig").Kernels.load(d);
+        m.kv_ranks_poison = o.settings.kv_ranks_poison;
         if (c.exl3_mul1) m.mul1 = try @import("cuda_mul1.zig").Runtime.init(d);
         const pair = prompt_pair.wanted(o.settings.pair, o.settings.solo, world);
         const joint_experts = pair and o.settings.pair_experts;
@@ -234,6 +237,7 @@ pub const Engine = struct {
         errdefer if (e.pair) |*p| p.deinit();
         e.bd = try fw.Buffers.init(d, &e.w, fw.window_rows, false, o.capacity, e.m.mla_ovn);
         errdefer e.bd.deinit();
+        if (e.bd.kv_ranks) |*x| e.bp.kv_ranks.?.lend(x);
         if (e.mtpHead()) e.bm = try fw.Buffers.init(d, &e.w, fw.window_rows, false, o.capacity, e.m.mla_ovn);
         errdefer if (e.bm) |*b| b.deinit();
         if (e.mtp) e.bs = try fw.Buffers.initShared(d, &e.w, shared_rows, o.capacity, e.m.mla_ovn);

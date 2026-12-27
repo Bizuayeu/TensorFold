@@ -157,7 +157,7 @@ pub const Scratch = struct {
 };
 
 /// Looped layer `j`'s place among the looped layers that pick for themselves: its indexed layer's.
-fn group(c: *const cfg.Config, j: u32) usize {
+pub fn group(c: *const cfg.Config, j: u32) usize {
     var n: usize = 0;
     for (c.loop.prelude + 1..j + 1) |i| n += @intFromBool(!c.shared.isSet(i));
     return n;
@@ -238,7 +238,7 @@ fn attend(f: *const fw.Forward, r: fw.Rank, i: u32, R: usize) !void {
     const loop = c.loop;
     const j = loop.layerOf(i);
     const looped = i >= loop.prelude and i < loop.prelude + loop.body * loop.cycles;
-    const k: dsa_block.Kernels = .{ .set = f.set(), .ops = f.m.ops(), .prof = f.prof, .split = f.indexSplit(r), .columns = f.dsaColumns(r) };
+    const k: dsa_block.Kernels = .{ .set = f.set(), .ops = f.m.ops(), .prof = f.prof, .split = f.indexSplit(r), .columns = f.dsaColumns(r), .ranks = try @import("cuda_kv_ranks.zig").of(f, r, j) };
     const a = r.w.layers[j].mixer.mla;
     if (looped and i >= loop.prelude + loop.body) return second(k, f.stream, a, r, j, R);
     const s = if (looped) r.b.loop.?.lists(c, r.b.dsa, j) else r.b.dsa;
@@ -281,7 +281,12 @@ fn second(k: dsa_block.Kernels, stream: cuda.Stream, layer: dsa_block.Layer, r: 
         const own: dsa_block.Caches = .{ .lc = set -% keys.base * keys.row, .ik = 0, .ig = 0, .pk = 0, .pk_rows = 0 };
         try dsa_block.writeLatent(k.set, stream, l, own, v, .{}, g.st.pos_dev, g.rows);
         try dsa_block.ropeQueries(k.set, stream, l, v, g.rows, g.st.pos_dev);
-        try keyLists(k, stream, r, g, j, v);
+        var lists = try listsOf(r, g, j, v);
+        if (k.ranks) |*u| if (lists.picks != 0) { // the first cycle's picks, in their order, where its rows were gathered
+            try u.gather(stream, first, lists.picks, lists.picked, g.rows, lists.w, false);
+            lists.picks = u.room.mapped;
+        };
+        try lists.write(k.ops, stream, g.rows);
         try latent.sparseAttentionFormat(k.set, stream, v.qa, first, 0, .{}, v.tokens, v.counts, c.keyWidth() + c.loop.window, v.partials, v.ol, g.rows, l.heads, l.row(), l.scale());
     }
     dsa_block.windowMark(k, stream, .attend);
