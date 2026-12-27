@@ -386,6 +386,9 @@ pub fn run(gpu: check.Gpu) !void {
     // positions; the split run on two virtual ranks the same bytes
     const mc = 700;
     const mem_rows = try rig.scratch(mc * row * 2);
+    // the plain pass once more, so the cache holds this block's rows whatever ran on it since
+    try fam.forward.dsaAttention(k, kx, rig.s, &cfg, &fw, T, bufs, d.h, d.out, 0, T);
+    try check.expect(std.mem.eql(u8, first, try rig.bytes(d.out, T * hidden * 2)), "ernie5_5-layer-dsa: the plain pass before the branch differs", .{});
     try k.copy2d(rig.s, d.cache, row * 2, mem_rows, row * 2, row * 2, mc);
     var mtok: [mc]i32 = undefined;
     for (&mtok, 0..) |*x, i| x.* = @intCast(i);
