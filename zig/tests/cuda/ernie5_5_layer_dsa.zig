@@ -410,5 +410,33 @@ pub fn run(gpu: check.Gpu) !void {
     }
     std.debug.print("the memory's branch against float64: |error| / row RMS mean {e:.3} with the branch, {e:.3} without it, {e:.3} with its q at offset 0 (the block alone: {e:.3}); split: {d} of {d} bf16 differ\n", .{ errs[0], errs[1], errs[2], sum / @as(f64, @floatFromInt(total)), bsplit, T * hidden });
     try check.expect(bsplit == 0 and errs[0] < errs[1] and errs[0] < errs[2], "ernie5_5-layer-dsa: the branch: split {d} differ; float64 with it {e:.3}, without {e:.3}, offset 0 {e:.3}", .{ bsplit, errs[0], errs[1], errs[2] });
+    // each rank finishing its own rows (dsa_local) with the memory, both merges: the unsplit run's bytes. The planted
+    // control: the second rank's q at the first rows' positions
+    const entries = fam.memory.partialCount(T, heads, ref.list, mc);
+    const joint: cuda.mla.Partials = .{ .po = try rig.scratch(entries * kv_lora * 4), .pm = try rig.scratch(entries * 4), .pl = try rig.scratch(entries * 4) };
+    for ([_]?cuda.mla.Partials{ null, joint }) |shared| {
+        const label = if (shared == null) "add" else "share";
+        var mb = bb;
+        mb.mem.?.shared = shared;
+        try fam.forward.dsaAttention(k, kx, rig.s, &cfg, &fw, T, mb, d.h, d.out, 0, T);
+        const whole_mem = try a.dupe(u8, try rig.bytes(d.out, T * hidden * 2));
+        try check.expect(!std.mem.eql(u8, whole_mem, first), "ernie5_5-layer-dsa: {s}: the memory changed no output", .{label});
+        for ([_]bool{ false, true }) |planted| {
+            const mem_out = try rig.output(T * hidden * 2);
+            for (0..2) |r| {
+                var rb = ib;
+                inline for (.{ .{ "picks", ref.topk }, .{ "picked", 1 }, .{ "tok", ref.list }, .{ "cnt", 1 } }) |f| @field(rb, f[0]) = try rig.output(T * f[1] * 4);
+                rb.mem = mb.mem;
+                try fam.forward.dsaShared(k, kx, rig.s, &cfg, &fw, T, rb, d.h, 0, T, fam.forward.indexRows(T, r, fam.model.window_rows));
+                const p = try fam.hca_rows.plan(T, fam.hca_cuda.hca.window, r);
+                if (planted) rb.mem.?.pos -= p.first * 4;
+                try fam.dsa_local.finish(k, kx, try fam.forward.splitKernels(&hk), rig.s, &cfg, &fw, rb, rankBufs(rk[r]), sb, mem_out, p);
+            }
+            const off = util.diffCols(whole_mem, try rig.bytes(mem_out, T * hidden * 2), T, hidden, hidden, 0);
+            std.debug.print("rows split with the memory ({s}{s}): {d} of {d} bf16 differ from the unsplit run\n", .{ label, if (planted) ", planted" else "", off, T * hidden });
+            try check.expect((off == 0) != planted, "ernie5_5-layer-dsa: {s}: the rows' split with the memory differs in {d} (planted {})", .{ label, off, planted });
+        }
+    }
+    check.pass("ernie5_5-layer-dsa: each rank finishing its own rows with the memory gives the unsplit run's bytes, added and shared; q at the other rows' positions does not", .{});
     check.pass("ernie5_5-layer-dsa: the memory's branch ({d} rows, q {d} on, alpha 1) nearest float64 with it ({e:.3} against {e:.3} without, {e:.3} at offset 0), the split run the same bytes", .{ mc, mc, errs[0], errs[1], errs[2] });
 }

@@ -21,7 +21,26 @@ pub const MemBranch = struct {
     om: u64, // bf16 [rows][heads][value]: the branch's output
     alpha: f32,
     shared: ?cuda.mla.Partials = null, // present only for a joint softmax
+
+    /// The branch for a call's rows from `first` on (dsa_local.finish): the q positions go by row, the rest do not.
+    pub fn from(x: MemBranch, first: usize) MemBranch {
+        var y = x;
+        if (y.pos != 0) y.pos += first * @sizeOf(i32);
+        return y;
+    }
 };
+
+test "a rank's own rows read the memory at their own positions" {
+    const t = @import("std").testing;
+    const x: MemBranch = .{ .rows = 8, .count = 700, .tok = 16, .cnt = 24, .pos = 4096, .qm = 32, .om = 40, .alpha = 1 };
+    var want = x;
+    want.pos = 4096 + 1024 * 4;
+    try t.expectEqual(want, x.from(1024));
+    want.pos = 0;
+    var own = x;
+    own.pos = 0;
+    try t.expectEqual(want, own.from(1024));
+}
 
 /// Place the memory chunks after the stream chunks at this call's actual row and head counts.
 fn after(p: cuda.mla.Partials, entries: usize) cuda.mla.Partials {

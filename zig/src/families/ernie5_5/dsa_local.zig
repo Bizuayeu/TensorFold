@@ -34,6 +34,7 @@ pub fn finish(
     b.pos += p.first * 4;
     b.tok += p.first * list * 4;
     b.cnt += p.first * 4;
+    if (b.mem) |branch| b.mem = branch.from(p.first);
     try fw.dsaLists(x, s, b, p.count);
     var halves = [_]fw.DsaRankBufs{ scratch, scratch };
     halves[1].o += p.count * (c.mla.heads / 2) * c.mla.value * 2;
