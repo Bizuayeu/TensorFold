@@ -51,6 +51,36 @@ fn logitsAfter(a: std.mem.Allocator, m: *ernie.model.Model, ids: []const u32, cu
     return got;
 }
 
+/// Every logit of two streams' windows, each stream at its own position: a call each, or one shared body (batch.zig).
+fn windowsOf(a: std.mem.Allocator, m: *ernie.model.Model, ids: []const u32, shared: bool) ![]f32 {
+    const at = [_]usize{ 41, 170 };
+    const wide = [_]usize{ 3, 8 };
+    const v: usize = m.w.config.vocab;
+    var states: [2]ernie.model.Stream = undefined;
+    var live: [2]*ernie.model.Stream = undefined;
+    var open: usize = 0;
+    defer for (live[0..open]) |st| m.close(st);
+    var b: ernie.batch = .{};
+    for (at, wide, 0..) |p, n, i| {
+        states[i] = try m.open();
+        live[i] = &states[i];
+        open += 1;
+        try m.feed(live[i], ids[i..][0..p]);
+        try b.add(i + 1, p, ids[200 + 9 * i ..][0..n], false);
+    }
+    if (shared) {
+        m.batch_ffn = true;
+        try check.expect(m.accepts(&b, &live), "ernie5_5-memory: the shared body refused two windows", .{});
+        try m.batchBody(&b, &live);
+    }
+    const got = try a.alloc(f32, b.rows * v);
+    for (b.parts(), live) |p, st| {
+        if (shared) try m.head(p.offset, p.n, false) else try m.feedWindow(st, b.tokens(p));
+        try m.readLogits(got[p.offset * v ..][0 .. p.n * v]);
+    }
+    return got;
+}
+
 fn same(x: []const f32, y: []const f32) bool {
     return std.mem.eql(u8, std.mem.sliceAsBytes(x), std.mem.sliceAsBytes(y));
 }
@@ -215,4 +245,17 @@ pub fn run(gpu: check.Gpu) !void {
     try check.expect(!same(shared, plain), "share changed no logit", .{});
     try check.expect(same(shared, try logitsAfter(a, &mv, prompt, &.{ 1, 127, 50 })), "share differs on two ranks", .{});
     check.pass("ernie5_5-memory: share preserves zero-alpha bits and agrees on two virtual ranks", .{});
+
+    // two streams' windows in one shared body: each reads the memory at its own stream's positions
+    const bare = try windowsOf(a, &m, prompt, false);
+    for ([_]ernie.memory.Settings{ .{}, .{ .merge = .share } }) |set| {
+        try ernie.memory.load(a, &mv, bytes, id, set);
+        const lone = try windowsOf(a, &mv, prompt, false);
+        try check.expect(!same(lone, bare), "ernie5_5-memory: the windows' logits do not show the memory ({s})", .{@tagName(set.merge)});
+        try check.expect(same(try windowsOf(a, &mv, prompt, true), lone), "ernie5_5-memory: two windows verified together read the memory otherwise ({s})", .{@tagName(set.merge)});
+        // the control: every window's memory positions one stream's distance off
+        mv.mem.?.pos += (170 - 41) * @sizeOf(i32);
+        try check.expect(!same(try windowsOf(a, &mv, prompt, true), lone), "ernie5_5-memory: windows at another stream's positions read the same ({s})", .{@tagName(set.merge)});
+    }
+    check.pass("ernie5_5-memory: two streams' windows verified together match a call each, add and share; other positions do not", .{});
 }
