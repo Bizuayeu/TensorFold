@@ -161,6 +161,7 @@ extern "C" __global__ void __launch_bounds__(256)
     tf_glm_kv4_chunks_r24(const __nv_bfloat16* qa, const __nv_bfloat16* lc, const int* pos, const int* tok,
                           const int* cnt, float* po, float* pm, float* pl, int64_t rows, int64_t heads, int64_t w,
                           float scale, int sparse, const int* pt, int64_t pstep) {
+  glm_pdl::enter();
   glm_attn::chunks_wide<32, false, 64, false, false, true, glm_attn::Eights, 16, 24>(qa, lc, pos, tok, cnt, po, pm, pl, rows,
                                                                                      heads, w, scale, sparse, pt, pstep);
 }
@@ -168,6 +169,7 @@ extern "C" __global__ void __launch_bounds__(256)
     tf_glm_kvt_chunks_r24(const __nv_bfloat16* qa, const __nv_bfloat16* lc, const int* pos, const int* tok,
                           const int* cnt, float* po, float* pm, float* pl, int64_t rows, int64_t heads, int64_t w,
                           float scale, int sparse, const int* pt, int64_t pstep) {
+  glm_pdl::enter();
   glm_attn::chunks_wide<32, false, 64, false, false, true, glm_kv4::Turbo, 16, 24>(qa, lc, pos, tok, cnt, po, pm, pl, rows,
                                                                                    heads, w, scale, sparse, pt, pstep);
 }
