@@ -381,6 +381,15 @@ extern "C" __global__ void __launch_bounds__(256)
     ernie55h::out_gate<ernie55h::gated>(z, g, out, n);
 }
 
+// mERNIE's branch (families/ernie5_5/memory.zig): o = bf16(o + alpha * om) in place, one rounding (fp32 fma, then
+// bf16); alpha 0 leaves o's bits as they were.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_ernie55_memory_add(__nv_bfloat16* __restrict__ o, const __nv_bfloat16* __restrict__ om, float alpha,
+                          long long n) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) o[i] = __float2bfloat16_rn(__fmaf_rn(alpha, __bfloat162float(om[i]), __bfloat162float(o[i])));
+}
+
 // The contract's planted control: the sigmoid left in fp32 for the product, as core's tf_gate_rows has it.
 extern "C" __global__ void __launch_bounds__(256)
     tf_ctl_ernie55_out_gate_unrounded(const __nv_bfloat16* __restrict__ z, const __nv_bfloat16* __restrict__ g,

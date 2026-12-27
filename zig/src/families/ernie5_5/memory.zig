@@ -1,6 +1,7 @@
 //! mERNIE's memory: a kept prompt prefix's DSA latent rows in a file, loaded beside every stream's own rows.
 //! TF_ERNIE55_MEMORY_DUMP=<folder>: each kept state of at most `max_rows` positions writes its rows there (`dump`).
-//! TF_ERNIE55_MEMORY=<file>: one such file, checked against the folder and put on the device at startup (`load`).
+//! TF_ERNIE55_MEMORY=<file>: one such file, checked against the folder and put on the device at startup (`load`); then
+//! the chosen DSA layers run a branch over its rows beside each row's own attention (forward.MemBranch).
 const std = @import("std");
 const cuda = @import("cuda");
 const profile = @import("profile");
@@ -9,6 +10,9 @@ const snap = @import("snap.zig");
 
 pub const load_env = "TF_ERNIE55_MEMORY";
 pub const dump_env = "TF_ERNIE55_MEMORY_DUMP";
+pub const alpha_env = "TF_ERNIE55_MEMORY_ALPHA";
+pub const layers_env = "TF_ERNIE55_MEMORY_LAYERS";
+pub const offset_env = "TF_ERNIE55_MEMORY_OFFSET";
 
 /// The most rows a memory holds: its branch reads every row, where the indexer picks a stream's top 2,048.
 /// cc-defer: a memory keeps the rotated rows of a prefix at positions 0..count-1 only; the k_pe before rotation and the
@@ -38,8 +42,28 @@ pub const File = struct {
     rows: []const u8,
 };
 
-/// A loaded memory on the device: every DSA layer's rows, [layers][count][row bytes], and the file's sha256.
-pub const Memory = struct { ptr: u64, count: u32, layers: u32, digest: [32]u8 };
+/// The branch's settings: its weight, the DSA layers that run it (bit l: layer l; none: every one) and its q's offset
+/// from each row's position (none: the memory's count, as if the memory stood before the stream).
+/// cc-defer: fixed at startup for every stream; per-conversation memories (a load call, the cache key, a tp op) wait
+/// for stage 7.
+pub const Settings = struct { alpha: f32 = 1, layers: ?u64 = null, offset: ?u32 = null };
+
+/// A loaded memory on the device: every DSA layer's rows ([layers][count][row bytes]), the file's sha256, and the
+/// branch's settings and work buffers (forward.MemBranch).
+pub const Memory = struct {
+    ptr: u64,
+    count: u32,
+    layers: u32,
+    digest: [32]u8,
+    alpha: f32,
+    on: u64, // bit l: layer l runs the branch
+    offset: u32,
+    tok: u64, // i32 [count]: 0 .. count - 1
+    cnt: u64, // i32 [model rows]: count
+    pos: u64, // i32 [positions]: p + offset; 0 at offset 0 (the attention's q as it is)
+    qm: u64, // bf16 [model rows][heads][row]; 0 at offset 0
+    om: u64, // bf16 [model rows][heads][value]
+};
 
 /// Where kept states write their rows, and what each memory file records.
 pub const Dump = struct { io: std.Io, dir: []const u8, ident: Ident, program: [32]u8 };
@@ -155,16 +179,80 @@ pub fn setting(name: [:0]const u8) !?[]const u8 {
     };
 }
 
-/// `bytes`, a memory file, checked against `m` and its folder, then its rows on the device as `m.mem`.
-pub fn load(a: std.mem.Allocator, m: *model.Model, bytes: []const u8, id: Ident) !void {
+/// The branch's settings from the process (`on`: a memory is loaded; else any of them set is refused).
+pub fn settings(on: bool) !Settings {
+    const env = @import("sys").environment;
+    var set: Settings = .{};
+    set.alpha = try env.read(f32, alpha_env, set.alpha);
+    set.offset = try env.read(?u32, offset_env, null);
+    if (try env.list(layers_env)) |text| {
+        var bits: u64 = 0;
+        var it = std.mem.tokenizeScalar(u8, text, ',');
+        while (it.next()) |w| {
+            const t = std.mem.trim(u8, w, " ");
+            if (t.len == 0) continue;
+            const l = std.fmt.parseInt(u6, t, 10) catch {
+                std.log.err("{s}=\"{s}\": expected {s}", .{ layers_env, text, env.rule(layers_env).forms });
+                return error.InvalidEnvironment;
+            };
+            bits |= @as(u64, 1) << l;
+        }
+        set.layers = bits;
+    }
+    if (!on and (env.rawText(alpha_env) != null or env.rawText(offset_env) != null or set.layers != null)) {
+        std.log.err("{s}, {s} and {s} set a memory's branch: they need {s}", .{ alpha_env, layers_env, offset_env, load_env });
+        return error.InvalidEnvironment;
+    }
+    return set;
+}
+
+/// The settings' sha256 with the file's: what both ranks must share (tp.Identity.memory).
+pub fn digestWith(bytes: []const u8, set: Settings) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(bytes);
+    h.update(std.mem.asBytes(&set.alpha));
+    h.update(std.mem.asBytes(&(set.layers orelse 0)));
+    h.update(std.mem.asBytes(&(set.offset orelse std.math.maxInt(u32))));
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// `bytes`, a memory file, checked against `m` and its folder, then its rows on the device as `m.mem` with the
+/// branch's work buffers for `m`'s rows and positions.
+pub fn load(a: std.mem.Allocator, m: *model.Model, bytes: []const u8, id: Ident, set: Settings) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const f = try decode(arena.allocator(), bytes);
+    const x = arena.allocator();
+    const f = try decode(x, bytes);
     var buf: [max_layers]u32 = undefined;
-    try check(&f, dsaLayers(m, &buf), rowBytes(m), id);
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
-    m.mem = .{ .ptr = try m.remember(f.rows), .count = f.count, .layers = @intCast(f.layers.len), .digest = digest };
+    const dsa = dsaLayers(m, &buf);
+    try check(&f, dsa, rowBytes(m), id);
+    var all: u64 = 0;
+    for (dsa) |l| all |= @as(u64, 1) << @intCast(l);
+    const on = set.layers orelse all;
+    if (on == 0 or on & ~all != 0) return error.MemoryLayers;
+    const offset = set.offset orelse f.count;
+    const positions: usize = m.store.positions;
+    if (@as(u64, positions) + offset > std.math.maxInt(i32)) return error.MemoryOffset;
+    const c = &m.w.config;
+    const heads: usize = c.mla.heads;
+    var mem: Memory = .{ .ptr = try m.remember(f.rows), .count = f.count, .layers = @intCast(f.layers.len), .digest = undefined, .alpha = set.alpha, .on = on, .offset = offset, .tok = 0, .cnt = 0, .pos = 0, .qm = 0, .om = 0 };
+    std.crypto.hash.sha2.Sha256.hash(bytes, &mem.digest, .{});
+    const tok = try x.alloc(i32, f.count);
+    for (tok, 0..) |*v, i| v.* = @intCast(i);
+    mem.tok = try m.put(std.mem.sliceAsBytes(tok));
+    const cnt = try x.alloc(i32, m.rows);
+    @memset(cnt, @intCast(f.count));
+    mem.cnt = try m.put(std.mem.sliceAsBytes(cnt));
+    if (offset != 0) {
+        const pv = try x.alloc(i32, positions);
+        for (pv, 0..) |*v, p| v.* = @intCast(p + offset);
+        mem.pos = try m.put(std.mem.sliceAsBytes(pv));
+        mem.qm = try m.buf(m.rows * heads * (rowBytes(m) / 2) * 2);
+    }
+    mem.om = try m.buf(m.rows * heads * @as(usize, c.mla.value) * 2);
+    m.mem = mem;
 }
 
 /// Kept states from here on write their rows into `dir` (an existing folder).

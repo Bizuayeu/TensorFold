@@ -254,14 +254,31 @@ pub fn expand(w: *const Weights, hi: usize, ol: []const f64, out: []f64) void {
     }
 }
 
-/// One row's attention as the vendor's MLA runs it, absorbed: q [64][256] in, the heads' outputs [64][256] out.
-pub fn attendRow(w: *const Weights, q: []const f64, cache: []const f64, keys: []const u32, sc: []f64, out: []f64) void {
+/// mERNIE's branch in float64: the block's own latent rows 0 .. count - 1 as the memory, q's rope dims turned at the
+/// row's position plus `offset`, a softmax with the sinks over the memory alone, bf16(o + alpha * o_mem) before VHA.
+pub const Branch = struct { count: usize, offset: usize, alpha: f64 };
+
+/// A row's branch: its q before the rope turn ([64][256]), where it turns, the memory's keys.
+pub const BranchAt = struct { b: Branch, raw: []const f64, at: usize, keys: []const u32, inv: *const [rope / 2]f32 };
+
+/// One row's attention as the vendor's MLA runs it, absorbed: q [64][256] in, the heads' outputs [64][256] out; with a
+/// branch, each head's output gets the memory's added.
+pub fn attendRow(w: *const Weights, q: []const f64, cache: []const f64, keys: []const u32, sc: []f64, out: []f64, br: ?BranchAt) void {
     var qa: [row]f64 = undefined;
     var ol: [kv_lora]f64 = undefined;
     for (0..heads) |hi| {
         absorb(w, hi, q[hi * qh ..][0..qh], &qa);
         attendHead(&qa, cache, keys, w.sinks[hi], sc, &ol);
         expand(w, hi, &ol, out[hi * vd ..][0..vd]);
+        const x = br orelse continue;
+        // qa's latent dims as they are, its rope dims from q unturned, turned at the branch's position
+        var pe: [rope]f64 = x.raw[hi * qh + nope ..][0..rope].*;
+        gptj(&pe, x.inv, x.at);
+        for (&pe, qa[kv_lora..row]) |e, *d| d.* = bfr(e);
+        attendHead(&qa, cache, x.keys, w.sinks[hi], sc, &ol);
+        var om: [vd]f64 = undefined;
+        expand(w, hi, &ol, &om);
+        for (out[hi * vd ..][0..vd], om) |*o, v| o.* = bfr(o.* + x.b.alpha * v);
     }
 }
 
@@ -285,6 +302,11 @@ pub fn vhaRow(w: *const Weights, o: []f64) void {
 pub const Ref = struct { out: []f64, lists: []u32, counts: []usize };
 
 pub fn reference(a: std.mem.Allocator, w: *const Weights, h: []const u16) !Ref {
+    return referenceWith(a, w, h, null);
+}
+
+/// `reference` with mERNIE's branch (none: as it is).
+pub fn referenceWith(a: std.mem.Allocator, w: *const Weights, h: []const u16, br: ?Branch) !Ref {
     const inv = cuda.mla.ropeFreqs(theta);
     const hf = try a.alloc(f64, h.len);
     for (hf, h) |*o, v| o.* = bf(v);
@@ -301,6 +323,11 @@ pub fn reference(a: std.mem.Allocator, w: *const Weights, h: []const u16) !Ref {
     normRows(qc, q_lora, q_lora, w.q_norm);
     const q = try proj(a, qc, n, q_lora, w.q_b, true);
     const qi = try proj(a, qc, n, q_lora, w.ix_q, true);
+    // the branch's q before the turn, and its keys: the memory's rows, all of them
+    const raw: []const f64 = if (br != null) try a.dupe(f64, q) else &.{};
+    const mem_keys = try a.alloc(u32, if (br) |x| x.count else 0);
+    for (mem_keys, 0..) |*x, i| x.* = @intCast(i);
+    if (mem_keys.len > list) return error.BranchKeys;
     for (rows, 0..) |r, j| {
         for (0..heads) |hi| {
             const pe = q[(j * heads + hi) * qh + nope ..][0..rope];
@@ -324,7 +351,8 @@ pub fn reference(a: std.mem.Allocator, w: *const Weights, h: []const u16) !Ref {
         const m = scoreRow(score, qi[j * ix_heads * ix_dim ..][0 .. ix_heads * ix_dim], wts[j * ix_heads ..][0..ix_heads], keys, r);
         counts[j] = try keysOf(a, r, score[0..m], lists[j * list ..][0..list]);
         const out = o[j * heads * vd ..][0 .. heads * vd];
-        attendRow(w, q[j * heads * qh ..][0 .. heads * qh], cache, lists[j * list ..][0..counts[j]], sc, out);
+        const at: ?BranchAt = if (br) |x| .{ .b = x, .raw = raw[j * heads * qh ..][0 .. heads * qh], .at = r + x.offset, .keys = mem_keys, .inv = &inv } else null;
+        attendRow(w, q[j * heads * qh ..][0 .. heads * qh], cache, lists[j * list ..][0..counts[j]], sc, out, at);
         vhaRow(w, out);
     }
     // the output gate and o_proj

@@ -51,11 +51,12 @@ pub const Hca = struct {
     vha_fn: cuda.Function,
     inv_fn: cuda.Function,
     gate_fn: cuda.Function,
+    mem_add_fn: cuda.Function, // mERNIE's branch (memory.zig)
 
     pub fn load(d: *const cuda.Driver) !Hca {
         var mod = try cuda.Module.load(d, cuda.kernels.ernie5_5_hca);
         errdefer mod.unload();
-        return .{ .mod = mod, .compress_fn = try mod.function("tf_ernie55_hca_compress"), .vha_fn = try mod.function("tf_ernie55_vha"), .inv_fn = try mod.function("tf_ernie55_inv_rope"), .gate_fn = try mod.function("tf_ernie55_out_gate") };
+        return .{ .mod = mod, .compress_fn = try mod.function("tf_ernie55_hca_compress"), .vha_fn = try mod.function("tf_ernie55_vha"), .inv_fn = try mod.function("tf_ernie55_inv_rope"), .gate_fn = try mod.function("tf_ernie55_out_gate"), .mem_add_fn = try mod.function("tf_ernie55_memory_add") };
     }
 
     pub fn unload(x: *Hca) void {
@@ -78,6 +79,17 @@ pub const Hca = struct {
     }
 
     /// n bf16 values of z and its gate logits g (n % 8 == 0): bf16(z bf16(sigmoid(g))) into out, HCA's and DSA's.
+    /// mERNIE's branch: o (bf16 [n]) = bf16(o + alpha * om) in place, one rounding.
+    pub fn memoryAdd(x: *const Hca, s: cuda.Stream, o: u64, om: u64, alpha: f32, n: usize) !void {
+        if (n == 0) return;
+        var a: cuda.Args = .{};
+        a.add(o);
+        a.add(om);
+        a.add(alpha);
+        a.add(@as(i64, @intCast(n)));
+        try cuda.launch.launch(x.mem_add_fn, .{ .grid = .{ .x = @intCast((n + threads - 1) / threads) }, .block = .{ .x = threads } }, s, &a);
+    }
+
     pub fn outGate(x: *const Hca, s: cuda.Stream, z: u64, g: u64, out: u64, n: usize) !void {
         try outGateWith(x.gate_fn, s, z, g, out, n);
     }

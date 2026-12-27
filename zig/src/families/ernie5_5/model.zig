@@ -124,7 +124,7 @@ pub const Model = struct {
         return b.ptr;
     }
 
-    fn put(m: *Model, bytes: []const u8) !u64 {
+    pub fn put(m: *Model, bytes: []const u8) !u64 {
         const b = try DeviceBuffer.fromHost(m.d, bytes);
         errdefer {
             var x = b;
@@ -255,6 +255,16 @@ pub const Model = struct {
     /// The pool's free pages shuffled (Paging.shuffle), so a stream's table is not a run.
     pub fn shufflePages(m: *Model, seed: u64) void {
         if (m.paging) |*pg| pg.shuffle(seed);
+    }
+
+    /// mERNIE's branch at layer `li` for a stream's rows from its p0; none without a memory or off there.
+    fn memoryAt(m: *const Model, li: usize, p0: usize) ?forward.MemBranch {
+        const x = m.mem orelse return null;
+        if ((x.on >> @intCast(li)) & 1 == 0) return null;
+        var dj: usize = 0; // the DSA layers before it, the memory's layer order
+        for (m.plan.layers[0..li]) |l| dj += @intFromBool(l.attention == .dsa);
+        const rb: usize = memory.rowBytes(m);
+        return .{ .rows = x.ptr + dj * x.count * rb, .count = x.count, .tok = x.tok, .cnt = x.cnt, .pos = if (x.pos == 0) 0 else x.pos + p0 * 4, .qm = x.qm, .om = x.om, .alpha = x.alpha };
     }
 
     /// mERNIE's memory rows on the device, read back before any row uses them.
@@ -557,6 +567,7 @@ pub const Model = struct {
                 }
                 b.pos = m.posv + p0 * 4;
                 b.icnt = m.icnt + p0 * 4;
+                b.mem = m.memoryAt(li, p0);
                 const kx: forward.DsaKernels = .{ .qk = &m.k.qk, .si = &m.k.si, .topk = &m.k.topk, .index = &m.k.index };
                 if (!m.split) {
                     try forward.dsaAttention(k, kx, s, c, &wl.attention.dsa, m.store.positions, b, input, output, p0, n);

@@ -10,5 +10,8 @@ pub const rules = [_]Rule{
     .{ .name = "TF_ERNIE55_DRAFT_HALVES", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 runs a DSpark block's head and Markov picks whole on rank 0 at two ranks, not on each rank's half of the vocabulary, with the same drafts)" },
     .{ .name = "TF_ERNIE55_SNAP_TAIL", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 keeps a raw prompt's state one token before its end, for a later prompt extending it)" },
     .{ .name = "TF_ERNIE55_MEMORY", .scope = .cuda, .kind = .path, .forms = "a path without control characters to a memory file TF_ERNIE55_MEMORY_DUMP wrote for this folder (unset: no memory)" },
+    .{ .name = "TF_ERNIE55_MEMORY_ALPHA", .scope = .cuda, .kind = .real, .forms = "a finite weight of at least 0 for the memory's branch (default 1; 0 runs it and adds nothing)" },
+    .{ .name = "TF_ERNIE55_MEMORY_LAYERS", .scope = .cuda, .kind = .names, .max = 64, .forms = "comma-separated DSA layer numbers that run the memory's branch (default: every DSA layer)" },
+    .{ .name = "TF_ERNIE55_MEMORY_OFFSET", .scope = .cuda, .kind = .u32, .forms = "a whole number of positions the branch's q stands after its row's (default: the memory's rows; 0: the row's own)" },
     .{ .name = "TF_ERNIE55_MEMORY_DUMP", .scope = .cuda, .kind = .path, .forms = "a path without control characters to an existing folder each kept state of at most 2048 positions writes its DSA rows to (unset: none)" },
 };

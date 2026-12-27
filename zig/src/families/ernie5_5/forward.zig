@@ -199,7 +199,47 @@ pub const DsaBufs = struct {
     y: u64,
     halves: u64, // fp32 [2][n][hidden]
     parts: cuda.mla.Partials,
+    /// mERNIE's branch at this layer (memory.zig); none: the layer reads its stream's rows alone.
+    mem: ?MemBranch = null,
 };
+
+/// mERNIE's branch at a DSA layer: the attention's q over the memory's rows alone (its own softmax, the same sinks),
+/// expanded and added to the attention's o before VHA as bf16(o + alpha * o_mem).
+pub const MemBranch = struct {
+    rows: u64, // bf16 [count][kv_lora + rope]: this layer's memory rows, rope dims turned at positions 0 .. count - 1
+    count: usize,
+    tok: u64, // i32 [count]: 0 .. count - 1, every row's key list (chunksOn's w 0: one list for all rows)
+    cnt: u64, // i32 [rows]: count, for every row
+    pos: u64, // i32 [n]: the branch's q positions (each row's plus the offset); 0: the attention's q as it is
+    qm: u64, // bf16 [rows][heads][kv_lora + rope]: q with its rope dims turned at `pos`
+    om: u64, // bf16 [rows][heads][value]: the branch's output
+    alpha: f32,
+};
+
+/// The branch for hn heads of n rows: q (q_b's, [n][hn][nope + rope]) and qa (absorbed, [n][hn][kv_lora + rope]) as
+/// the attention had them; parts and ol as scratch (the attention is done with them); o ([n][hn][value]) added to.
+fn memoryBranch(k: Kernels, s: cuda.Stream, c: *const Config, x: MemBranch, inv: u64, q: u64, qa: u64, parts: cuda.mla.Partials, ol: u64, o: u64, wv: u64, sinks: u64, n: usize, hn: usize) !void {
+    const m = c.mla;
+    const kl: usize = m.kv_lora;
+    const row: usize = kl + m.rope;
+    const nope: usize = m.nope;
+    const qh: usize = nope + m.rope;
+    const vd: usize = m.value;
+    const nch = (x.count + chunk - 1) / chunk;
+    if (x.count == 0 or nch > dsaChunks()) return error.DsaShape;
+    var qm = qa;
+    if (x.pos != 0) {
+        // the latent columns as they are, the rope columns turned again at the branch's positions
+        qm = x.qm;
+        try k.copy2d(s, qa, row * 2, qm, row * 2, kl * 2, n * hn);
+        try k.mla.rope(s, .{ .x = q + nope * 2, .x_row = hn * qh, .x_head = qh, .out = qm + kl * 2, .o_row = hn * row, .o_head = row }, n, hn, x.pos, inv, 1);
+    }
+    const scale: f32 = @floatCast(1 / @sqrt(@as(f64, @floatFromInt(qh))));
+    try k.mla.chunksOn(s, qm, x.rows, x.tok, .{ .tokens = x.tok, .counts = x.cnt, .w = 0, .sparse = true }, parts, n, hn, nch, scale);
+    try k.mla.mergeSink(s, parts, sinks, ol, n, hn, nch);
+    try k.mla.expandV(s, ol, wv, x.om, n, hn, vd, kl);
+    try k.hca.memoryAdd(s, o, x.om, x.alpha, n * hn * vd);
+}
 
 /// The rows [first, first + count) of a call whose indexer scores and picks a rank makes: all, or its share at world 2.
 pub const Rows = struct { first: usize, count: usize };
@@ -312,6 +352,7 @@ pub fn dsaAttention(k: Kernels, x: DsaKernels, s: cuda.Stream, c: *const Config,
     try k.mla.chunksOn(s, b.qa, b.cache, b.pos, .{ .tokens = b.tok, .counts = b.cnt, .w = window.topk + window.window, .sparse = true }, b.parts, n, heads, nch, scale);
     try k.mla.mergeSink(s, b.parts, w.sinks, b.ol, n, heads, nch);
     try k.mla.expandV(s, b.ol, w.wv, b.o, n, heads, vd, kl);
+    if (b.mem) |mb| try memoryBranch(k, s, c, mb, b.inv, b.q, b.qa, b.parts, b.ol, b.o, w.wv, w.sinks, n, heads);
     try k.hca.vha(s, b.o, w.u, w.v, b.ov, n, vd);
     try k.mm(s, b.qrn, ql, n, w.gate, b.g, .bf16);
     try k.hca.outGate(s, b.ov, b.g, b.y, n * heads * vd);
@@ -339,6 +380,7 @@ pub fn dsaRankFront(k: Kernels, x: SplitKernels, s: cuda.Stream, c: *const Confi
     try k.mla.chunksOn(s, r.qa, b.cache, b.pos, .{ .tokens = b.tok, .counts = b.cnt, .w = window.topk + window.window, .sparse = true }, r.parts, n, rh, nch, scale);
     try k.mla.mergeSink(s, r.parts, w.sinks + i * rh * 4, r.ol, n, rh, nch);
     try k.mla.expandV(s, r.ol, w.wv + i * rh * vd * kl * 2, r.o, n, rh, vd, kl);
+    if (b.mem) |mb| try memoryBranch(k, s, c, mb, b.inv, r.q, r.qa, r.parts, r.ol, r.o, w.wv + i * rh * vd * kl * 2, w.sinks + i * rh * 4, n, rh);
     try hca_cuda.vhaZPartWith(x.z, s, r.o, w.u + i * rh * hca.vha_rank * 2, sp.zparts + i * n * vd * hca.vha_rank * 4, n, vd, rh);
 }
 

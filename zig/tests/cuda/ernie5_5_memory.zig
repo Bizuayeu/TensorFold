@@ -1,6 +1,7 @@
 //! `ernie5_5-memory`: mERNIE's memory file (memory.zig) on the fixture. A kept prefix's DSA rows are written as rank 0
 //! and rank 1 would, read back, loaded on the device, and they are a longer prompt's first rows however it is fed, on a
-//! stream's own buffer and on shuffled pages.
+//! stream's own buffer and on shuffled pages. Its branch (forward.MemBranch): alpha 0 leaves every logit's bits, alpha 1
+//! changes them the same way however the prompt is fed and on two virtual ranks.
 const std = @import("std");
 const cuda = @import("cuda");
 const ernie = @import("ernie5_5");
@@ -22,6 +23,37 @@ const count = 700;
 const longer = 1500;
 /// Past the most rows a memory holds: its dump writes nothing.
 const over = ernie.memory.max_rows + 52;
+/// The branch's prompt (after the memory's ids, not them) and the greedy steps read after it.
+const asked = 300;
+const drawn = 8;
+
+/// The logits of `ids`' last row fed in `cuts` (the rest whole), then of `drawn` - 1 greedy steps, in turn.
+fn logitsAfter(a: std.mem.Allocator, m: *ernie.model.Model, ids: []const u32, cuts: []const usize) ![]f32 {
+    var st = try m.open();
+    defer m.close(&st);
+    var at: usize = 0;
+    for (cuts) |n| {
+        try m.feed(&st, ids[at..][0..n]);
+        at += n;
+    }
+    if (at < ids.len) try m.feed(&st, ids[at..]);
+    const v: usize = m.w.config.vocab;
+    const got = try a.alloc(f32, drawn * v);
+    for (0..drawn) |i| {
+        const row = got[i * v ..][0..v];
+        try m.readLogits(row);
+        var best: u32 = 0;
+        for (row, 0..) |x, j| if (x > row[best]) {
+            best = @intCast(j);
+        };
+        if (i + 1 < drawn) try m.feed(&st, &.{best});
+    }
+    return got;
+}
+
+fn same(x: []const f32, y: []const f32) bool {
+    return std.mem.eql(u8, std.mem.sliceAsBytes(x), std.mem.sliceAsBytes(y));
+}
 
 /// Every DSA layer's latent rows after `ids` fed in `cuts` (the rest whole), from the stream's kept state.
 fn latentAfter(a: std.mem.Allocator, m: *ernie.model.Model, ids: []const u32, cuts: []const usize) ![]u8 {
@@ -124,15 +156,42 @@ pub fn run(gpu: check.Gpu) !void {
     defer ml.deinit();
     var other = id;
     other.checkpoint = @splat(7);
-    if (ernie.memory.load(a, &ml, bytes, other)) |_| {
+    if (ernie.memory.load(a, &ml, bytes, other, .{})) |_| {
         try check.expect(false, "ernie5_5-memory: a memory for another checkpoint loaded", .{});
     } else |e| try check.expect(e == error.MemoryCheckpoint and ml.mem == null, "ernie5_5-memory: another checkpoint: {s}", .{@errorName(e)});
-    try ernie.memory.load(a, &ml, bytes, id);
+    try ernie.memory.load(a, &ml, bytes, id, .{});
     const x = ml.mem.?;
     const back = try a.alloc(u8, f.rows.len);
     try (cuda.DeviceBuffer{ .d = gpu.d, .ptr = x.ptr, .len = back.len, .borrowed = true }).download(0, back);
     try check.expect(x.count == count and x.layers == layers.len and std.mem.eql(u8, back, f.rows), "ernie5_5-memory: the loaded rows differ from the file's", .{});
     check.pass("ernie5_5-memory: loaded {d} rows; a memory for another checkpoint refused", .{x.count});
+
+    // the branch: alpha 0 runs it and adds nothing; alpha 1 changes the logits, the same way however the prompt is fed
+    // and on two virtual ranks; its q at the rows' own positions (offset 0) reads the memory otherwise
+    const prompt = ids[count..][0..asked];
+    const plain = try logitsAfter(a, &m, prompt, &.{});
+    var m0 = try ernie.model.Model.init(gpu.gpa, gpu.d, s, &w, &k, rows, positions, false);
+    defer m0.deinit();
+    try ernie.memory.load(a, &m0, bytes, id, .{ .alpha = 0 });
+    try check.expect(same(try logitsAfter(a, &m0, prompt, &.{}), plain), "ernie5_5-memory: the branch at alpha 0 changed a logit", .{});
+    const one = try logitsAfter(a, &ml, prompt, &.{});
+    try check.expect(!same(one, plain), "ernie5_5-memory: the branch at alpha 1 changed no logit", .{});
+    const by_row = try a.alloc(usize, asked);
+    @memset(by_row, 1);
+    var mv = try ernie.model.Model.init(gpu.gpa, gpu.d, s, &w, &k, rows, positions, true);
+    defer mv.deinit();
+    try ernie.memory.load(a, &mv, bytes, id, .{});
+    for ([_]struct { []const u8, []const f32 }{
+        .{ "in cuts", try logitsAfter(a, &ml, prompt, &.{ 1, 127, 50 }) },
+        .{ "a row at a time", try logitsAfter(a, &ml, prompt, by_row) },
+        .{ "on two virtual ranks", try logitsAfter(a, &mv, prompt, &.{}) },
+    }) |c| try check.expect(same(c[1], one), "ernie5_5-memory: with the branch, the prompt fed {s} differs from fed whole", .{c[0]});
+    var mo = try ernie.model.Model.init(gpu.gpa, gpu.d, s, &w, &k, rows, positions, false);
+    defer mo.deinit();
+    try ernie.memory.load(a, &mo, bytes, id, .{ .offset = 0 });
+    const own = try logitsAfter(a, &mo, prompt, &.{});
+    try check.expect(!same(own, one) and !same(own, plain), "ernie5_5-memory: the branch's q at offset 0 reads as at offset {d} or as none", .{count});
+    check.pass("ernie5_5-memory: the branch at alpha 0 leaves the logits' bits; at alpha 1 it changes them, the same fed whole, in cuts, a row at a time and on two virtual ranks; offset 0 otherwise", .{});
 
     // planted: a kept state past the most rows a memory holds writes no file
     {

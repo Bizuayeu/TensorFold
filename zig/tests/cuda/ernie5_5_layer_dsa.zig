@@ -94,6 +94,19 @@ fn splitPass(k: fam.forward.Kernels, x: fam.forward.SplitKernels, s: cuda.Stream
     try s.synchronize();
 }
 
+/// |error| / row RMS, averaged over the chosen rows' outputs, against float64's.
+fn meanError(out: []align(1) const u16, want: []const f64) f64 {
+    var sum: f64 = 0;
+    for (ref.rows, 0..) |r, j| {
+        const wr = want[j * hidden ..][0..hidden];
+        var sq: f64 = 0;
+        for (wr) |v| sq += v * v;
+        const rr = @sqrt(sq / hidden);
+        for (out[r * hidden ..][0..hidden], wr) |g, v| sum += @abs(ref.bf(g) - v) / rr;
+    }
+    return sum / @as(f64, @floatFromInt(ref.rows.len * hidden));
+}
+
 /// Device i32 values, copied into an aligned slice.
 fn i32s(a: std.mem.Allocator, bytes: []const u8) ![]i32 {
     const out = try a.alloc(i32, bytes.len / 4);
@@ -367,4 +380,32 @@ pub fn run(gpu: check.Gpu) !void {
     const cuts = try family.compare(&rig, a, k, kx, &fw, .{ .h = d.h, .posv = d.posv, .icnt = d.icnt, .inv = d.inv, .rows = T }, first);
     std.debug.print("the forward on fresh state against the pass: {d}, {d} and {d} of {d} bf16 outputs differ whole, in chunks and row by row\n", .{ cuts[0], cuts[1], cuts[2], T * hidden });
     try check.expect(cuts[0] == 0 and cuts[1] == 0 and cuts[2] == 0, "ernie5_5-layer-dsa: the forward in chunks or rows differs from the pass", .{});
+
+    // mERNIE's branch (forward.MemBranch): the block's own rows 0 .. 699 as the memory, the branch's q 700 positions
+    // on, alpha 1. Against float64 with that branch, nearer than float64 without it or with its q at the rows' own
+    // positions; the split run on two virtual ranks the same bytes
+    const mc = 700;
+    const mem_rows = try rig.scratch(mc * row * 2);
+    try k.copy2d(rig.s, d.cache, row * 2, mem_rows, row * 2, row * 2, mc);
+    var mtok: [mc]i32 = undefined;
+    for (&mtok, 0..) |*x, i| x.* = @intCast(i);
+    var mcnt: [T]i32 = undefined;
+    @memset(&mcnt, mc);
+    var mpos: [T]i32 = undefined;
+    for (&mpos, 0..) |*x, t| x.* = @intCast(t + mc);
+    var bb = bufs;
+    bb.mem = .{ .rows = mem_rows, .count = mc, .tok = try rig.input(std.mem.sliceAsBytes(&mtok)), .cnt = try rig.input(std.mem.sliceAsBytes(&mcnt)), .pos = try rig.input(std.mem.sliceAsBytes(&mpos)), .qm = try rig.scratch(T * heads * row * 2), .om = try rig.scratch(T * heads * vd * 2), .alpha = 1 };
+    try fam.forward.dsaAttention(k, kx, rig.s, &cfg, &fw, T, bb, d.h, d.out, 0, T);
+    const branched = try a.dupe(u8, try rig.bytes(d.out, T * hidden * 2));
+    try check.expect(!std.mem.eql(u8, branched, first), "ernie5_5-layer-dsa: the memory's branch changed no output", .{});
+    try splitPass(k, try fam.forward.splitKernels(&hk), rig.s, &cfg, &fw, bb, &rk, sb, split_out, false);
+    const bsplit = util.diffCols(branched, try rig.bytes(split_out, T * hidden * 2), T, hidden, hidden, 0);
+    var errs: [3]f64 = undefined;
+    for ([_]?ref.Branch{ .{ .count = mc, .offset = mc, .alpha = 1 }, null, .{ .count = mc, .offset = 0, .alpha = 1 } }, &errs) |br, *e| {
+        const wb = if (br) |x| (try ref.referenceWith(a, &w, h, x)).out else want.out;
+        e.* = meanError(std.mem.bytesAsSlice(u16, branched), wb);
+    }
+    std.debug.print("the memory's branch against float64: |error| / row RMS mean {e:.3} with the branch, {e:.3} without it, {e:.3} with its q at offset 0 (the block alone: {e:.3}); split: {d} of {d} bf16 differ\n", .{ errs[0], errs[1], errs[2], sum / @as(f64, @floatFromInt(total)), bsplit, T * hidden });
+    try check.expect(bsplit == 0 and errs[0] < errs[1] and errs[0] < errs[2], "ernie5_5-layer-dsa: the branch: split {d} differ; float64 with it {e:.3}, without {e:.3}, offset 0 {e:.3}", .{ bsplit, errs[0], errs[1], errs[2] });
+    check.pass("ernie5_5-layer-dsa: the memory's branch ({d} rows, q {d} on, alpha 1) nearest float64 with it ({e:.3} against {e:.3} without, {e:.3} at offset 0), the split run the same bytes", .{ mc, mc, errs[0], errs[1], errs[2] });
 }
