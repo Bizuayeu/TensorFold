@@ -67,6 +67,7 @@ MISMATCH = {"token_hex_1": "e" * 64}
 UNCONFIGURED = {"checkpoint": "org/unlisted@rev1"}
 BROKEN_UNCONFIGURED = {**UNCONFIGURED, "broken": True}
 EMPTY_ENTRY = {"checkpoint": "org/empty@rev1"}
+OVERSIZED = {"trailing_spaces": vpg.MAX_RECEIPT_BYTES}
 
 
 def _bundle_with(tmp_dir, *receipts):
@@ -77,10 +78,11 @@ def _bundle_with(tmp_dir, *receipts):
     for i, options in enumerate(receipts):
         options = dict(options)
         broken = options.pop("broken", False)
+        tail = " " * options.pop("trailing_spaces", 0)
         rec = _make_receipt(base_sha, measured_sha, **options)
         if broken:
             rec["claim"] = "edited"
-        files[f"docs/receipts/r{i}/perf-receipt.json"] = json.dumps(rec)
+        files[f"docs/receipts/r{i}/perf-receipt.json"] = json.dumps(rec) + tail
     head_sha = commit(files, "add receipts")
     bundle = Path(tmp_dir) / "bundle"
     bundle.mkdir()
@@ -164,6 +166,7 @@ class PerfGoldenGateTests(unittest.TestCase):
             ("unconfigured and mismatch", [UNCONFIGURED, MISMATCH], "failure"),
             ("entry that lists no prompt", [EMPTY_ENTRY], "skip"),
             ("no checkpoint name", [{"checkpoint": None}, UNCONFIGURED], "skip"),
+            ("match and a valid receipt over the size limit", [MATCH, OVERSIZED], "failure"),
         ):
             with self.subTest(name), tempfile.TemporaryDirectory() as d:
                 repo, bundle, head_sha = _bundle_with(d, *receipts)
@@ -171,6 +174,17 @@ class PerfGoldenGateTests(unittest.TestCase):
                     repo, bundle, head_sha, fetch_head=False, golden_env=GOLDEN_JSON,
                 )
                 self.assertEqual(action, want, desc)
+
+    def test_golden_map_that_is_not_an_object_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo, bundle, head_sha = _bundle_with(d, MATCH)
+            for golden_env in ("[]", '"abc"', "null"):
+                with self.subTest(golden_env):
+                    action, desc = vpg.evaluate_golden_bundle(
+                        repo, bundle, head_sha, fetch_head=False, golden_env=golden_env,
+                    )
+                    self.assertEqual(action, "failure", desc)
+                    self.assertIn("not a JSON object", desc)
 
     def test_unconfigured_checkpoint_posts_no_status_and_is_named_in_the_log(self):
         with tempfile.TemporaryDirectory() as d:

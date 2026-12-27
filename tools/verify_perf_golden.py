@@ -165,6 +165,8 @@ def evaluate_golden_bundle(
     if len(checkpoints) != len(receipt_paths):
         return "failure", "Receipt failed golden token_sha256 verification"
     golden = json.loads(golden_env)
+    if not isinstance(golden, dict):
+        return "failure", "TF_GOLDEN_TOKEN_HASHES is not a JSON object"
     if missing := sorted({repr(c) for c in checkpoints if not golden.get(c)}):
         return "skip", f"No golden token_sha256 reference for {', '.join(missing)}; skipping commit status."
     proof = " with a signed hardware attestation" if signed else ""
