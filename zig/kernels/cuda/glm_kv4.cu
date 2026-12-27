@@ -45,6 +45,7 @@ __device__ __forceinline__ void hadamard(float (&x)[4]) {
 }
 
 // Eight-bit index keys for glm_index_scores.cuh's tiles: two stages of stored rows after one bf16 tile without scales.
+template <bool INT8>
 struct Keys8 {
   static constexpr bool packed = true;
   static constexpr int BP = glm_index::BP, D = glm_index::D, extra = 128;
@@ -64,7 +65,8 @@ struct Keys8 {
     for (int idx = threadIdx.x; idx < BP * (D / 8); idx += blockDim.x) {
       const int key = idx / (D / 8), u = idx % (D / 8);
       uint4 v;
-      get_codes(row(tile, buf, key) + 8 * u, 1.0f, &v.x);
+      if constexpr (INT8) get_int8(row(tile, buf, key) + 8 * u, 1.0f, &v.x);
+      else get_codes(row(tile, buf, key) + 8 * u, 1.0f, &v.x);
       *reinterpret_cast<uint4*>(tile + glm_index::tile_at(key, u)) = v;
     }
   }
@@ -73,7 +75,7 @@ struct Keys8 {
   }
 };
 
-// A stored row's latent as two TFQ v6 tiles of 4.5 bits, 256 values each, over its row scale: a warp reads a tile.
+// A stored row's latent as two TFQ v6 tiles of 4.5 bits, 256 values each, over its row scale, a warp a tile; int8 keys.
 struct Turbo {
   static constexpr bool own = true;
   static constexpr int WORDS = 36;
@@ -95,6 +97,9 @@ struct Turbo {
       }
     }
   }
+  static __device__ __forceinline__ void rope(const unsigned char* row, int u, uint32_t* out) {
+    get_int8(row + AT_ROPE + 8 * u, reinterpret_cast<const float*>(row + AT_ROW)[1], out);
+  }
 };
 
 }  // namespace glm_kv4
@@ -110,14 +115,13 @@ extern "C" __global__ void __launch_bounds__(64)
 }
 
 // Rows of `lat` rounded in place to what their 4-bit rows read back: a bf16 cache then holds the 4-bit cache's values.
-extern "C" __global__ void __launch_bounds__(64) tf_glm_kv4_round(__nv_bfloat16* lat, int64_t stride, int from) {
+extern "C" __global__ void __launch_bounds__(64) tf_glm_kv4_round(__nv_bfloat16* lat, int64_t stride) {
   glm_pdl::enter();
   __shared__ __align__(8) unsigned char row[glm_kv4::ROW];
   __nv_bfloat16* x = lat + blockIdx.x * stride;
   glm_kv4::encode(x, row);
   __syncthreads();
   for (int u = threadIdx.x; u < glm_kv4::UNITS; u += blockDim.x) {
-    if (u < from) continue;  // eights below `from` stay
     uint32_t v[4];
     glm_kv4::get_eight(row, u, v);
     memcpy(x + 8 * u, v, 16);
@@ -178,9 +182,9 @@ extern "C" __global__ void __launch_bounds__(256)
                                                                                  heads, w, scale, sparse, pt, pstep);
 }
 
-// Index keys ik [pos + r][128] turned and stored in 8 bits at pk, in order or on pages of 512; `round`: back as bf16.
+// Index keys ik [pos + r][128] turned and stored in 8 bits at pk, `int8` as beside TFQ v6 rows, on pages of 512 or not; `round`: bf16.
 extern "C" __global__ void __launch_bounds__(32)
-    tf_glm_kv4_key(const __nv_bfloat16* ik, void* pk, const int* pos, const int* pt, int64_t ps, int round) {
+    tf_glm_kv4_key(const __nv_bfloat16* ik, void* pk, const int* pos, const int* pt, int64_t ps, int round, int int8) {
   glm_pdl::enter();
   using namespace glm_kv4;
   const int64_t at = (int64_t)pos[0] + blockIdx.x;
@@ -193,15 +197,15 @@ extern "C" __global__ void __launch_bounds__(32)
     amax = fmaxf(amax, fabsf(x[j]));
   }
   for (int o = 1; o < 32; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-  const uint32_t field = scale_field(amax);
+  const uint32_t field = scale_field(amax) + (int8 != 0);
   const float s = scale_of(field), inv = inverse_of(field);
   uint32_t c[4];
-  for (int j = 0; j < 4; ++j) c[j] = key_code(x[j], inv);
+  for (int j = 0; j < 4; ++j) c[j] = int8 ? int8_code(x[j], inv) : key_code(x[j], inv);
   const int64_t bytes = round ? 2 * KEY : KEY_ROW;
   unsigned char* row = static_cast<unsigned char*>(pk) + (pt ? (int64_t)pt[at >> 9] * ps + (at & 511) * bytes : at * bytes);
   if (round) {
     float v[4];
-    for (int j = 0; j < 4; ++j) v[j] = (c[j] & 0x80u ? -s : s) * e4m3_value(c[j] & 0x7fu);
+    for (int j = 0; j < 4; ++j) v[j] = int8 ? (float)(signed char)c[j] * s : (c[j] & 0x80u ? -s : s) * e4m3_value(c[j] & 0x7fu);
     const uint2 w = make_uint2(pair(v[0], v[1]), pair(v[2], v[3]));
     *reinterpret_cast<uint2*>(row + 2 * d0) = w;
     return;
@@ -231,6 +235,14 @@ extern "C" __global__ void __launch_bounds__(glm_index::RB * 32)
                       float* out, const int* pos, int64_t rows, int64_t np, int64_t nb, float scale, float wscale,
                       int64_t heads, int loop, const int* pt, int64_t ps) {
   glm_pdl::enter();
-  tf_glm_index_scores_body<false, glm_kv4::Keys8>(qi, wts, w_stride, pk, out, pos, rows, np, nb, scale, wscale, heads,
-                                                  loop, pt, ps, 1, 0, nullptr);
+  tf_glm_index_scores_body<false, glm_kv4::Keys8<false>>(qi, wts, w_stride, pk, out, pos, rows, np, nb, scale, wscale,
+                                                         heads, loop, pt, ps, 1, 0, nullptr);
+}
+extern "C" __global__ void __launch_bounds__(glm_index::RB * 32)
+    tf_glm_kvt_scores(const __nv_bfloat16* qi, const __nv_bfloat16* wts, int64_t w_stride, const __nv_bfloat16* pk,
+                      float* out, const int* pos, int64_t rows, int64_t np, int64_t nb, float scale, float wscale,
+                      int64_t heads, int loop, const int* pt, int64_t ps) {
+  glm_pdl::enter();
+  tf_glm_index_scores_body<false, glm_kv4::Keys8<true>>(qi, wts, w_stride, pk, out, pos, rows, np, nb, scale, wscale,
+                                                        heads, loop, pt, ps, 1, 0, nullptr);
 }

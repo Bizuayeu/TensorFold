@@ -48,7 +48,7 @@ constexpr int wide4_smem() {
   return wide_smem<HB, tf_kv_fp4::ROPE>() - (KT + HB - HS) * (LW + tf_kv_fp4::ROPE) * 2 + 2 * KT * tf_kv_fp4::ROW;
 }
 
-// A stored row's latent as kv_fp4.cuh has it; another form names its own widen<KW>(rows, kvs).
+// A stored row's latent as kv_fp4.cuh has it; another form names its own widen<KW>(rows, kvs) and rope(row, u, out).
 struct Eights { static constexpr bool own = false; };
 
 // RW roped columns follow latent; SPLIT pages by chunk; PAGED8: E4M3 through page table pt; FP4: `lc`, kv_fp4.cuh rows.
@@ -102,7 +102,8 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
     }
     for (int idx = t; idx < KT * (RW / 8); idx += blockDim.x) {
       const int key = idx / (KW / 8 - LW / 8), u = idx % (KW / 8 - LW / 8);
-      tf_kv_fp4::get_rope(rows + key * tf_kv_fp4::ROW, u, &v.x);
+      if constexpr (LAT::own) LAT::rope(rows + key * tf_kv_fp4::ROW, u, &v.x);
+      else tf_kv_fp4::get_rope(rows + key * tf_kv_fp4::ROW, u, &v.x);
       *reinterpret_cast<uint4*>(kvs + wide<KW>(key, LW / 8 + u)) = v;
     }
   };

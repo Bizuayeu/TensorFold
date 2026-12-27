@@ -8,7 +8,7 @@ const mla = cuda.mla;
 
 /// kv_fp4_host.cpp: the kernels' own header on the host.
 extern "c" fn tf_kv4_host_row(x: [*]const f32, row: [*]u8, back: [*]u16) void;
-extern "c" fn tf_kv4_host_key(x: [*]const f32, row: [*]u8, back: [*]u16) void;
+extern "c" fn tf_kv4_host_key(x: [*]const f32, row: [*]u8, back: [*]u16, int8: bool) void;
 
 const W = kv4.width;
 const keys = 1536; // three pages
@@ -208,11 +208,15 @@ pub fn run(gpu: check.Gpu) !void {
     }
     check.pass("glm-kv4-rows: {d} rows equal the host's bytes in order and on pages; dense and sparse attention equal bf16's over the rounded rows; a changed code is seen", .{keys});
     try indexKeys(gpu, a, s, &k);
+    var beside = k;
+    beside.turbo = try glm.kvt.Kernels.load(gpu.d, glm.kvt.stored_rate);
+    defer beside.turbo.?.unload();
+    try indexKeys(gpu, a, s, &beside);
     try secondCycle(gpu, a, s, &k, &m);
     try turbo(gpu, a, s, &k);
 }
 
-/// TF_GLM_KV4_ROUND=tfq..: normal rows read back as far off as TFQ's converter leaves them, the roped values 4-bit's.
+/// TF_GLM_KV4_ROUND=tfq..: normal rows read back as far off as TFQ's converter leaves them, the roped values int8's.
 fn turbo(gpu: check.Gpu, a: std.mem.Allocator, s: cuda.Stream, k: *const kv4.Kernels) !void {
     const n = 2048;
     var prng = std.Random.DefaultPrng.init(0x74667136);
@@ -233,13 +237,19 @@ fn turbo(gpu: check.Gpu, a: std.mem.Allocator, s: cuda.Stream, k: *const kv4.Ker
         try s.synchronize();
         const ms = @as(f64, @floatFromInt(check.now(gpu.io) - t0)) / 1e6;
         try cuda.memory.download(gpu.d, buf.ptr, std.mem.sliceAsBytes(got));
-        if (rate[0] == 0) @memcpy(four, got);
+        if (rate[0] == 9) @memcpy(four, got);
+        var keyed: [2]f64 = @splat(0); // the roped values' own size, and their error
         var worst: f64 = 1e9;
         var sum: f64 = 0; // over rows, each its own size
         for (0..n) |r| {
             const u = x[r * W ..][0..W];
             const v = got[r * W ..][0..W];
-            try check.expect(std.mem.eql(u16, v[512..], four[r * W ..][512..W]), "glm-kv4-rows: row {d}'s roped values are not the 4-bit row's", .{r});
+            if (rate[0] > 9) try check.expect(std.mem.eql(u16, v[512..], four[r * W ..][512..W]), "glm-kv4-rows: row {d}'s roped values are not the 4.5-bit row's", .{r});
+            for (u[512..], v[512..]) |i, j| {
+                const w: f64 = @as(f32, @bitCast(@as(u32, i) << 16));
+                keyed[0] += w * w;
+                keyed[1] += std.math.pow(f64, w - @as(f32, @bitCast(@as(u32, j) << 16)), 2);
+            }
             var p: f64 = 0;
             var e: f64 = 0;
             for (u[0..512], v[0..512]) |i, j| {
@@ -254,15 +264,17 @@ fn turbo(gpu: check.Gpu, a: std.mem.Allocator, s: cuda.Stream, k: *const kv4.Ker
             }
         }
         const db = -10 * @log10(sum / (n - 1));
-        std.debug.print("glm-kv4-rows: {s}, {d} rows in {d:.1} ms: {d:.2} dB, the worst row {d:.2}\n", .{ switch (rate[0]) {
+        const key_db = 10 * @log10(keyed[0] / keyed[1]);
+        try check.expect(if (rate[0] == 0) key_db < 33 else key_db > 37, "glm-kv4-rows: roped values {d:.2} dB from theirs", .{key_db});
+        std.debug.print("glm-kv4-rows: {s}, {d} rows in {d:.1} ms: {d:.2} dB, the worst row {d:.2}, roped values {d:.2}\n", .{ switch (rate[0]) {
             0 => "4-bit rows",
             9 => "TFQ v6 at 4.5 bits",
             10 => "TFQ v6 at 5 bits",
             else => "TFQ v6 at 5.5 bits",
-        }, n, ms, db, worst });
+        }, n, ms, db, worst, key_db });
         try check.expect(db > rate[1] and db < rate[2], "glm-kv4-rows: {d:.2} dB, not {d} to {d}", .{ db, rate[1], rate[2] });
     }
-    check.pass("glm-kv4-rows: rows rounded by TFQ v6 at 4.5, 5 and 5.5 bits lie at each rate's distance, their roped values the 4-bit rows'", .{});
+    check.pass("glm-kv4-rows: rows rounded by TFQ v6 at 4.5, 5 and 5.5 bits lie at each rate's distance, their roped values the 4.5-bit rows' int8 ones", .{});
 }
 
 /// GLM-5.4's second cycle over 4-bit rows against the bf16 lists': the same bytes past index_topk keys, near before.
@@ -380,7 +392,7 @@ fn indexKeys(gpu: check.Gpu, a: std.mem.Allocator, s: cuda.Stream, k: *const kv4
             h.* = if (r == 9) 0 else bf(rng.floatNorm(f32) * size * @as(f32, if (j == 3) 20 else 1)); // a zero key, a loud column
             f.* = @bitCast(@as(u32, h.*) << 16);
         }
-        tf_kv4_host_key(&wide, want[slotOf(r) * row8 ..].ptr, back[slotOf(r) * d ..].ptr);
+        tf_kv4_host_key(&wide, want[slotOf(r) * row8 ..].ptr, back[slotOf(r) * d ..].ptr, k.turbo != null);
     }
     const ik = try bufs.keep(try cuda.DeviceBuffer.fromHost(gpu.d, std.mem.sliceAsBytes(x)));
     const zero = try bufs.keep(try cuda.DeviceBuffer.fromHost(gpu.d, std.mem.asBytes(&@as(i32, 0))));
@@ -432,5 +444,5 @@ fn indexKeys(gpu: check.Gpu, a: std.mem.Allocator, s: cuda.Stream, k: *const kv4
     try s.synchronize();
     try cuda.memory.download(gpu.d, out, eight);
     try check.expect(!std.mem.eql(u8, eight, plain), "glm-kv4-rows: changed key codes pass unseen", .{});
-    check.pass("glm-kv4-rows: {d} index keys equal the host's bytes on pages, and their scores for {d} rows equal bf16 keys' of the same values; a changed code is seen", .{ keys, rows });
+    check.pass("glm-kv4-rows: {d} {s} index keys equal the host's bytes on pages, and their scores for {d} rows equal bf16 keys' of the same values; a changed code is seen", .{ keys, if (k.turbo != null) "int8" else "e4m3", rows });
 }

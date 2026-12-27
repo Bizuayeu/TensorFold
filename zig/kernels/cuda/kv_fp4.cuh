@@ -130,6 +130,11 @@ TF_KV4_FN void get_rope(const unsigned char* row, int u, uint32_t* out) {
   memcpy(&s, row + AT_ROW + 4, 4);
   get_codes(row + AT_ROPE + 8 * u, s, out);
 }
+// A key beside TFQ v6 rows (TFP6 5.5): int8 codes over twice scale_field's scale, nearest even; eight times s, exact.
+TF_KV4_FN uint32_t int8_code(float x, float inv) { return (uint32_t)(int)fminf(fmaxf(rintf(x * inv), -127.0f), 127.0f) & 0xffu; }
+TF_KV4_FN void get_int8(const unsigned char* codes, float s, uint32_t* out) {
+  for (int j = 0; j < 4; ++j) out[j] = pair((float)(signed char)codes[2 * j] * s, (float)(signed char)codes[2 * j + 1] * s);
+}
 TF_KV4_FN void get_eight(const unsigned char* row, int u, uint32_t* out) {
   if (u < LAT_UNITS) get_latent(row, u, out);
   else get_rope(row, u - LAT_UNITS, out);

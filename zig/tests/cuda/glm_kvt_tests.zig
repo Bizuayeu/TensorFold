@@ -5,6 +5,8 @@ const glm = @import("glm_cuda");
 const check = @import("check.zig");
 const mla = cuda.mla;
 
+extern "c" fn tf_kvt_host_rope(x: [*]const f32, codes: [*]u8, scale: *f32, back: [*]u16) void; // kv_fp4_host.cpp
+
 const W = glm.kv4.width;
 const row_bytes = glm.kv4.row_bytes;
 const keys = 1536;
@@ -93,11 +95,20 @@ pub fn run(gpu: check.Gpu) !void {
     try check.sameBytes("glm-kv4-rows: TFQ v6 rows stored by three ranks versus by one", try r.down(u8, woven, keys * row_bytes), bytes);
     for (caches) |c| try check.sameBytes("glm-kv4-rows: a layer's TFQ v6 rows in its own cache", (try r.down(u8, c + 7 * row_bytes, each * row_bytes)), try r.down(u8, sent + 2 * each * row_bytes, each * row_bytes));
 
-    // what they read back, as bf16 rows: the latent by this module, the roped columns as 4-bit rows have them
+    // what they read back, as bf16 rows, the roped columns' codes, scales and values the host's
     const back = try r.up(x);
     try tq.readBack(s, back, W, keys);
-    try glm.kv_ranks.launch(k.round_fn, s, keys, 64, .{ back, @as(i64, W), @as(c_int, mla.latent_width / 8) });
     const read = try r.down(u16, back, x.len);
+    for (0..keys) |i| {
+        var key: [64]f32 = undefined;
+        for (&key, x[i * W + 512 ..][0..64]) |*f, h| f.* = wide(h);
+        var codes: [64]u8 = undefined;
+        var own: f32 = undefined;
+        var values: [64]u16 = undefined;
+        tf_kvt_host_rope(&key, &codes, &own, &values);
+        const row = bytes[i * row_bytes ..][0..row_bytes];
+        try check.expect(std.mem.eql(u8, row[288..352], &codes) and std.mem.eql(u8, row[356..], std.mem.asBytes(&own)) and std.mem.eql(u16, read[i * W + 512 ..][0..64], &values), "glm-kv4-rows: row {d}'s roped key is not the host's int8 one", .{i});
+    }
     var err: f64 = 0;
     var all: f64 = 0;
     for (0..keys) |i| for (x[i * W ..][0..mla.latent_width], read[i * W ..][0..mla.latent_width]) |u, v| {
@@ -146,10 +157,12 @@ pub fn run(gpu: check.Gpu) !void {
     for (side, [_][]const u8{ "every key", "lists", "64 bf16 keys at most" }) |x2, what| {
         try check.expect(std.mem.eql(u8, x2[0], x2[1]), "glm-kv4-rows: attention over TFQ v6 rows ({s}) is not the bf16 one over what they read back", .{what});
     }
-    const other = try a.dupe(u8, bytes); // a control: one word of every row
-    for (0..keys) |i| other[i * row_bytes + 11] ^= 4;
-    try k.turboChunks(s, qa, try r.up(other), pos, lists, p, queries, heads, nch, scale);
-    try check.expect(!std.mem.eql(u8, try r.down(u8, at, n * 514 * 4), side[1][1]), "glm-kv4-rows: changed words pass unseen", .{});
+    for ([_]usize{ 11, 300 }) |byte| { // controls: one word, then one roped code, of every row
+        const other = try a.dupe(u8, bytes);
+        for (0..keys) |i| other[i * row_bytes + byte] ^= 4;
+        try k.turboChunks(s, qa, try r.up(other), pos, lists, p, queries, heads, nch, scale);
+        try check.expect(!std.mem.eql(u8, try r.down(u8, at, n * 514 * 4), side[1][1]), "glm-kv4-rows: a changed byte {d} passes unseen", .{byte});
+    }
 
     // a list's keys apart at `reach`, and a dense row's
     const row0 = 900;
@@ -176,5 +189,5 @@ pub fn run(gpu: check.Gpu) !void {
             try check.expect(got[queries + i] == some and (c == 0 or got[i] == far), "glm-kv4-rows: row {d} splits {d} and {d}, not {d} and {d}", .{ i, got[i], got[queries + i], far, some });
         }
     };
-    check.pass("glm-kv4-rows: TFQ v6 rows of 4.5 bits, {d} of them {d:.2} dB away, stored by three ranks as by one; attention over them equals bf16's over what they read back; a changed word is seen", .{ keys, db });
+    check.pass("glm-kv4-rows: TFQ v6 rows of 4.5 bits, {d} of them {d:.2} dB away, stored by three ranks as by one; their roped keys the host's int8 ones; attention over them equals bf16's over what they read back; a changed word and a changed key are seen", .{ keys, db });
 }

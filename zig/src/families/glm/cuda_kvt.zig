@@ -42,6 +42,7 @@ pub const Kernels = struct {
     beam_fn: cuda.Function,
     back_fn: cuda.Function,
     rows_fn: cuda.Function,
+    rope_fn: cuda.Function,
     unit_fn: cuda.Function,
     put_fn: cuda.Function,
     weave_fn: cuda.Function,
@@ -57,7 +58,7 @@ pub const Kernels = struct {
             inline 9, 10, 11 => |r| .{ try mod.function(std.fmt.comptimePrint("tf_glm_kvt_beam_r{d}", .{r})), try mod.function(std.fmt.comptimePrint("tf_glm_kvt_back_r{d}", .{r})) },
             else => return error.LatentShape,
         };
-        return .{ .mod = mod, .turn_fn = try mod.function("tf_glm_kvt_turn"), .beam_fn = beam, .back_fn = back, .rows_fn = try mod.function("tf_glm_kvt_rows"), .unit_fn = try mod.function("tf_glm_kvt_unit"), .put_fn = try mod.function("tf_glm_kvt_put"), .weave_fn = try mod.function("tf_glm_kvt_weave"), .split_fn = try mod.function("tf_glm_kvt_split"), .rate = rate, .room = try .alloc(d, at_once * (latent * 4 + 4 + tiles_a_row * (search_words + wordsOf(rate) + 3) * 4)) };
+        return .{ .mod = mod, .turn_fn = try mod.function("tf_glm_kvt_turn"), .beam_fn = beam, .back_fn = back, .rows_fn = try mod.function("tf_glm_kvt_rows"), .rope_fn = try mod.function("tf_glm_kvt_rope"), .unit_fn = try mod.function("tf_glm_kvt_unit"), .put_fn = try mod.function("tf_glm_kvt_put"), .weave_fn = try mod.function("tf_glm_kvt_weave"), .split_fn = try mod.function("tf_glm_kvt_split"), .rate = rate, .room = try .alloc(d, at_once * (latent * 4 + 4 + tiles_a_row * (search_words + wordsOf(rate) + 3) * 4)) };
     }
 
     pub fn unload(k: *Kernels) void {
@@ -100,9 +101,10 @@ pub const Kernels = struct {
         }
     }
 
-    /// Turned rows' latent in place as store()'s rows read it: what a bf16 cache of the same values holds.
+    /// Turned rows in place as store()'s rows read back: what a bf16 cache of the same values holds.
     pub fn readBack(k: *const Kernels, s: cuda.Stream, lat: u64, stride: usize, rows: usize) !void {
         if (stride != latent + 64) return error.LatentShape;
+        try k.ropes(s, lat, stride, rows);
         const p = k.parts();
         var r: usize = 0;
         while (r < rows) : (r += at_once) {
@@ -113,9 +115,14 @@ pub const Kernels = struct {
         }
     }
 
-    /// The latent of rows of `lat` (bf16, `stride` values apart) in place: encoded, and read back.
+    fn ropes(k: *const Kernels, s: cuda.Stream, lat: u64, stride: usize, rows: usize) !void {
+        if (rows > 0) try launch(k.rope_fn, s, rows, 64, .{ lat, @as(i64, @intCast(stride)) });
+    }
+
+    /// Rows of `lat` (bf16, `stride` values apart) in place: encoded, and read back.
     pub fn round(k: *const Kernels, s: cuda.Stream, lat: u64, stride: usize, rows: usize) !void {
-        if (stride < latent) return error.LatentShape;
+        if (stride < latent + 64) return error.LatentShape;
+        try k.ropes(s, lat, stride, rows);
         const p = k.parts();
         var r: usize = 0;
         while (r < rows) : (r += at_once) {

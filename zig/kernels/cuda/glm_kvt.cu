@@ -38,6 +38,17 @@ __device__ __forceinline__ float ordered_sum(float* s, float v) {
   return all;
 }
 
+// The int8 scale's exponent field for a rotary key whose 64 values a block's threads hold.
+__device__ __forceinline__ uint32_t rope_field(float* top, float x) {
+  top[threadIdx.x] = fabsf(x);
+  __syncthreads();
+  for (int o = 32; o > 0; o >>= 1) {
+    if ((int)threadIdx.x < o) top[threadIdx.x] = fmaxf(top[threadIdx.x], top[threadIdx.x + o]);
+    __syncthreads();
+  }
+  return tf_kv_fp4::scale_field(top[0]) + 1u;
+}
+
 // Row b of sets of turned bf16 rows, `each` a set: `step` apart from `first` on, in rings of `ring` rows.
 __device__ __forceinline__ const __nv_bfloat16* source(const __nv_bfloat16* src, int64_t ring, int64_t first, int step, int each, int64_t b) {
   return src + (b / each * ring + (first + b % each * step) % ring) * WIDE;
@@ -137,7 +148,7 @@ TF_GLM_KVT_RATE(9, 6u, 3u, 3, 5)
 TF_GLM_KVT_RATE(10, 8u, 3u, 3, 5)
 TF_GLM_KVT_RATE(11, 6u, 4u, 3, 2)
 
-// tf_glm_kvt_unit's rows, encoded, as kv_fp4.cuh's with words for e2m1 codes: b's in its set's cache, or in `out`.
+// tf_glm_kvt_unit's rows as kv_fp4.cuh's, words for the e2m1 codes and int8 keys: b's in its set's cache, or in `out`.
 extern "C" __global__ void __launch_bounds__(64)
     tf_glm_kvt_put(const uint32_t* __restrict__ words, const float* __restrict__ tiles, const float* __restrict__ rms,
                    const __nv_bfloat16* __restrict__ src, int64_t ring, int64_t first, int step, int each, int64_t from,
@@ -153,20 +164,25 @@ extern "C" __global__ void __launch_bounds__(64)
   unsigned char* row = (caches ? reinterpret_cast<unsigned char*>(caches[b / each]) : out) + (to + b % each) * kv::ROW;
   const float s = fitted<9>(words, tiles, rms, y, sum), x = __bfloat162float(source(src, ring, first, step, each, b)[LATENT + t]);
   for (int i = t; i < WORDS; i += 64) reinterpret_cast<uint32_t*>(row)[i] = words[r * WORDS + i];
-  sum[t] = fabsf(x);
-  __syncthreads();
-  for (int o = 32; o > 0; o >>= 1) {
-    if (t < o) sum[t] = fmaxf(sum[t], sum[t + o]);
-    __syncthreads();
-  }
-  const uint32_t field = kv::scale_field(sum[0]);
-  codes[t] = (unsigned char)kv::key_code(x, kv::inverse_of(field));
+  const uint32_t field = rope_field(sum, x);
+  codes[t] = (unsigned char)kv::int8_code(x, kv::inverse_of(field));
   __syncthreads();
   if (t < ROPE / 8) reinterpret_cast<uint64_t*>(row + kv::AT_ROPE)[t] = reinterpret_cast<const uint64_t*>(codes)[t];
   if (t == 0) {
     reinterpret_cast<float*>(row + kv::AT_ROW)[0] = s;
     reinterpret_cast<float*>(row + kv::AT_ROW)[1] = kv::scale_of(field);
   }
+}
+
+// The 64 roped values of rows of `lat` (stride values apart) in place, as tf_glm_kvt_put's rows read them back.
+extern "C" __global__ void __launch_bounds__(64) tf_glm_kvt_rope(__nv_bfloat16* lat, int64_t stride) {
+  glm_pdl::enter();
+  __shared__ float top[64];
+  __nv_bfloat16* at = lat + blockIdx.x * stride + LATENT + threadIdx.x;
+  const float x = __bfloat162float(*at);
+  const uint32_t field = rope_field(top, x);
+  const uint32_t code = tf_kv_fp4::int8_code(x, tf_kv_fp4::inverse_of(field));
+  *at = __float2bfloat16_rn((float)(signed char)code * tf_kv_fp4::scale_of(field));
 }
 
 // The ranks' stored rows [world][each] as the window's: row r is rank r % world's, its r / world th.

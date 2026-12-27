@@ -47,6 +47,7 @@ pub const Kernels = struct {
     key_fn: cuda.Function,
     query_fn: cuda.Function,
     scores_fn: cuda.Function,
+    int8_scores_fn: cuda.Function,
     window_fn: cuda.Function,
     turbo_fn: cuda.Function,
     whole_fn: [2]cuda.Function, // chunks_fn and turbo_fn, whole_heads a block
@@ -57,7 +58,7 @@ pub const Kernels = struct {
         if (image.len == 0) return error.BuiltWithoutKernels;
         var mod = try cuda.Module.load(d, image);
         errdefer mod.unload();
-        const k: Kernels = .{ .mod = mod, .write_fn = try mod.function("tf_glm_kv4_write"), .round_fn = try mod.function("tf_glm_kv4_round"), .chunks_fn = try mod.function("tf_glm_kv4_chunks_r16"), .turbo_fn = try mod.function("tf_glm_kvt_chunks_r16"), .whole_fn = .{ try mod.function("tf_glm_kv4_chunks_r24"), try mod.function("tf_glm_kvt_chunks_r24") }, .near_fn = try mod.function("tf_glm_kvt_near_r16"), .key_fn = try mod.function("tf_glm_kv4_key"), .query_fn = try mod.function("tf_glm_kv4_query"), .scores_fn = try mod.function("tf_glm_kv4_scores"), .window_fn = try mod.function("tf_glm_kv4_window") };
+        const k: Kernels = .{ .mod = mod, .write_fn = try mod.function("tf_glm_kv4_write"), .round_fn = try mod.function("tf_glm_kv4_round"), .chunks_fn = try mod.function("tf_glm_kv4_chunks_r16"), .turbo_fn = try mod.function("tf_glm_kvt_chunks_r16"), .whole_fn = .{ try mod.function("tf_glm_kv4_chunks_r24"), try mod.function("tf_glm_kvt_chunks_r24") }, .near_fn = try mod.function("tf_glm_kvt_near_r16"), .key_fn = try mod.function("tf_glm_kv4_key"), .query_fn = try mod.function("tf_glm_kv4_query"), .scores_fn = try mod.function("tf_glm_kv4_scores"), .int8_scores_fn = try mod.function("tf_glm_kvt_scores"), .window_fn = try mod.function("tf_glm_kv4_window") };
         try k.chunks_fn.allowDynamicShared(chunks_smem);
         try k.turbo_fn.allowDynamicShared(chunks_smem);
         for (k.whole_fn) |f| try f.allowDynamicShared(whole_smem);
@@ -86,17 +87,16 @@ pub const Kernels = struct {
         var a: cuda.Args = .{};
         a.add(lat);
         a.add(@as(i64, @intCast(stride)));
-        a.add(@as(c_int, if (k.turbo != null) mla.latent_width / 8 else 0));
-        if (k.turbo) |*x| try x.round(s, lat, stride, rows);
+        if (k.turbo) |*x| return x.round(s, lat, stride, rows);
         try cuda.launch.launch(k.round_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 64 } }, s, &a);
     }
 
-    /// Index keys ik [pos + r][128] turned, in 8 bits at pk (pages `ps` apart with `pt`); `bf16`: their values.
+    /// Index keys ik [pos + r][128] turned, in 8 bits at pk (pages `ps` apart with `pt`), int8 by TFQ v6 rows; `bf16`: their values.
     pub fn writeKeys(k: *const Kernels, s: cuda.Stream, ik: u64, pk: u64, pos: u64, pt: u64, ps: usize, rows: usize, bf16: bool) !void {
         if (rows == 0) return;
         if (!bf16 and (pk % 16 != 0 or ps % 16 != 0)) return error.LatentShape;
         var a: cuda.Args = .{};
-        inline for (.{ ik, pk, pos, pt, @as(i64, @intCast(ps)), @as(c_int, @intFromBool(bf16)) }) |v| a.add(v);
+        inline for (.{ ik, pk, pos, pt, @as(i64, @intCast(ps)), @as(c_int, @intFromBool(bf16)), @as(c_int, @intFromBool(k.turbo != null)) }) |v| a.add(v);
         try cuda.launch.launch(k.key_fn, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 32 } }, s, &a);
     }
 
@@ -114,7 +114,7 @@ pub const Kernels = struct {
         var a: cuda.Args = .{};
         inline for (.{ qi, wts, @as(i64, @intCast(w_stride)), pk, out, at, @as(i64, @intCast(rows)), @as(i64, @intCast(np)), @as(i64, @intCast(nb)), scale, wscale, @as(i64, @intCast(heads)), @as(c_int, @intCast(loop)), pt, @as(i64, @intCast(ps)) }) |v| a.add(v);
         const grid: [2]u32 = .{ @intCast((rows + index.score_rows - 1) / index.score_rows), @intCast((nb + loop - 1) / loop) };
-        try cuda.launch.launch(k.scores_fn, .{ .grid = .{ .x = grid[0], .y = grid[1] }, .block = .{ .x = index.threads } }, s, &a);
+        try cuda.launch.launch(if (k.turbo != null) k.int8_scores_fn else k.scores_fn, .{ .grid = .{ .x = grid[0], .y = grid[1] }, .block = .{ .x = index.threads } }, s, &a);
     }
 
     /// Each row's newest `keys` positions at `pos` into tokens i32 [rows][keys], and how many into counts.
