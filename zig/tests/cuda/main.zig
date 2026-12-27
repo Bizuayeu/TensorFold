@@ -331,6 +331,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "ernie5_5-layer-dsa")) return @import("ernie5_5_layer_dsa.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-upload")) return @import("ernie5_5_upload.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-model")) return @import("ernie5_5_model.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "ernie5_5-memory")) return @import("ernie5_5_memory.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-decode")) return @import("ernie5_5_decode.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-window")) return @import("ernie5_5_window.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-taps")) return @import("ernie5_5_taps.zig").run(gpu);

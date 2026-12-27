@@ -17,6 +17,7 @@ const route = @import("route.zig");
 const halves = @import("halves.zig");
 const l2pf = @import("l2pf.zig");
 const tp = @import("tp");
+const memory = @import("memory.zig");
 
 const DeviceBuffer = cuda.DeviceBuffer;
 const window = index_cuda.window;
@@ -107,6 +108,10 @@ pub const Model = struct {
     halves: ?[2]cuda.qmmf.Weight = null, // split: each rank's half of the head for a greedy window (halves.zig)
     hp: u64 = 0, // u32 [2][halves.words][window_rows]: the halves' tops, picks and faults, gathered
     prompt: ?*const @import("prompt_rows.zig").Pass = null, // rank 0's prompt_logprobs pass while its rows feed
+    /// mERNIE's memory (memory.zig): the DSA layers' rows of a kept prefix, loaded at startup; none: no memory.
+    mem: ?memory.Memory = null,
+    /// mERNIE: the folder kept states write their DSA rows to (memory.dump); none: they write none.
+    dump: ?memory.Dump = null,
     buffers: std.ArrayList(DeviceBuffer) = .empty,
 
     pub fn buf(m: *Model, len: usize) !u64 {
@@ -252,8 +257,19 @@ pub const Model = struct {
         if (m.paging) |*pg| pg.shuffle(seed);
     }
 
+    /// mERNIE's memory rows on the device, read back before any row uses them.
+    pub fn remember(m: *Model, rows: []const u8) !u64 {
+        const ptr = try m.put(rows);
+        const back = try m.gpa.alloc(u8, rows.len);
+        defer m.gpa.free(back);
+        try (DeviceBuffer{ .d = m.d, .ptr = ptr, .len = rows.len, .borrowed = true }).download(0, back);
+        if (!std.mem.eql(u8, rows, back)) return error.MemoryReadBack;
+        return ptr;
+    }
+
     pub fn deinit(m: *Model) void {
         if (m.l2) |*p| p.deinit();
+        if (m.dump) |d| m.gpa.free(d.dir);
         if (m.paging) |*p| p.deinit();
         for (m.buffers.items) |*b| b.free();
         m.buffers.deinit(m.gpa);

@@ -99,6 +99,8 @@ pub const Identity = extern struct {
     chunk: u64,
     world: u64,
     batch_ffn: u64 = 1,
+    /// mERNIE: the sha256 of the memory file both ranks load (memory.zig); zeros, none.
+    memory: [32]u8 = @splat(0),
 
     fn check(mine: *const Identity, peer: *const Identity) !void {
         if (!std.mem.eql(u8, std.mem.asBytes(mine), std.mem.asBytes(peer))) return error.RankIdentityMismatch;

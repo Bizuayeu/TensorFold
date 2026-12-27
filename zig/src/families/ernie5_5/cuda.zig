@@ -18,6 +18,7 @@ pub const model = @import("model.zig");
 pub const batch = @import("batch.zig");
 pub const backend = @import("backend.zig");
 pub const snap = @import("snap.zig");
+pub const memory = @import("memory.zig");
 pub const dspark = @import("dspark.zig");
 pub const drafter = @import("drafter.zig");
 pub const tp = @import("tp.zig");
@@ -56,4 +57,5 @@ test {
     _ = @import("l2pf.zig");
     _ = @import("l2pf_plan_test.zig");
     _ = @import("draft_halves.zig");
+    _ = @import("memory.zig");
 }

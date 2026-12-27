@@ -6,6 +6,7 @@ const model = @import("model.zig");
 const halves = @import("halves.zig");
 const sampled = @import("sampled.zig");
 const snap = @import("snap.zig");
+const memory = @import("memory.zig");
 const prompt_rows = @import("prompt_rows.zig");
 const tp = @import("tp.zig");
 
@@ -284,6 +285,8 @@ pub const Ernie = struct {
         }
         const got = k catch unreachable;
         got.id = x.kept;
+        // mERNIE: with TF_ERNIE55_MEMORY_DUMP, its DSA rows and the prompt's tokens into a memory file
+        memory.dump(x.gpa, x.m, &l.st, got, x.kept, 0, s.prompt());
         return got;
     }
 

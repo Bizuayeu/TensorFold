@@ -9,8 +9,8 @@ const Paging = @import("pages.zig").Paging;
 /// The rows a later row reads, copied out: every layer's in `runs` order.
 pub const Saved = struct { at: usize, bytes: []u8, id: u64 = 0 }; // id: the other rank's copy (backend.save), 0 alone
 
-/// A device run of a stream's state.
-const Run = struct { ptr: u64, len: usize };
+/// A device run of a stream's state; `latent`: a DSA layer's latent rows (memory.zig writes those alone).
+const Run = struct { ptr: u64, len: usize, latent: bool = false };
 
 /// Each layer's runs: HCA's blocks, last 127 keys and open block's compressor rows; DSA's latent rows and index keys.
 fn runs(m: *const model.Model, st: *const model.Stream, at: usize, out: *std.ArrayList(Run), gpa: std.mem.Allocator) !void {
@@ -33,10 +33,10 @@ fn runs(m: *const model.Model, st: *const model.Stream, at: usize, out: *std.Arr
         },
         .dsa => |x| {
             if (st.table == 0) {
-                try out.append(gpa, .{ .ptr = x.cache, .len = at * row });
+                try out.append(gpa, .{ .ptr = x.cache, .len = at * row, .latent = true });
             } else for (st.lease.ids.items[0..Paging.pages(at)], 0..) |id, i| {
                 const n = @min(Paging.rows, at - i * Paging.rows);
-                try out.append(gpa, .{ .ptr = x.cache + @as(usize, id) * m.paging.?.step() * row, .len = n * row });
+                try out.append(gpa, .{ .ptr = x.cache + @as(usize, id) * m.paging.?.step() * row, .len = n * row, .latent = true });
             }
             try out.append(gpa, .{ .ptr = x.ixk, .len = at * @as(usize, c.index.dim) * 2 });
         },
@@ -97,6 +97,24 @@ pub fn restore(gpa: std.mem.Allocator, m: *model.Model, st: *model.Stream, k: *c
         off += r.len;
     }
     st.len = k.at;
+}
+
+/// Every DSA layer's latent rows in `k`, kept from `st`: layer after layer, each its rows 0..k.at-1 in order.
+pub fn latent(gpa: std.mem.Allocator, m: *const model.Model, st: *const model.Stream, k: *const Saved, out: []u8) !void {
+    var list: std.ArrayList(Run) = .empty;
+    defer list.deinit(gpa);
+    try runs(m, st, k.at, &list, gpa);
+    var off: usize = 0;
+    var got: usize = 0;
+    for (list.items) |r| {
+        if (r.latent) {
+            if (got + r.len > out.len or off + r.len > k.bytes.len) return error.SnapShape;
+            @memcpy(out[got..][0..r.len], k.bytes[off..][0..r.len]);
+            got += r.len;
+        }
+        off += r.len;
+    }
+    if (off != k.bytes.len or got != out.len) return error.SnapShape;
 }
 
 pub fn drop(gpa: std.mem.Allocator, k: *Saved) void {

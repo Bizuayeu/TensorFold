@@ -14,6 +14,7 @@ const drafter = @import("drafter.zig");
 const tp = @import("tp.zig");
 const follower = @import("follower.zig");
 const draft_halves = @import("draft_halves.zig");
+const memory = @import("memory.zig");
 const folder = @import("load.zig");
 const plan = @import("plan.zig");
 const Paging = @import("pages.zig").Paging;
@@ -87,10 +88,22 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     const own = try gpa.create(Owned);
     errdefer gpa.destroy(own);
     own.* = .{ .gpa = gpa, .w = undefined, .k = undefined, .s = undefined, .m = undefined, .b = undefined };
+    // mERNIE (memory.zig): a memory file to load, or a folder for kept states' rows; not both (a memory's branch
+    // would change the rows a dump keeps)
+    const mem_path = try memory.setting(memory.load_env);
+    const dump_dir = try memory.setting(memory.dump_env);
+    if (mem_path != null and dump_dir != null) {
+        std.log.err("{s} and {s}: one or the other", .{ memory.load_env, memory.dump_env });
+        return error.InvalidEnvironment;
+    }
+    const mem_file: ?[]u8 = if (mem_path) |p| try std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(memory.max_file)) else null;
+    defer if (mem_file) |b| gpa.free(b);
     if (o.tp == 2) {
         var mine = try tp.identity(gpa, io, dir, o.context, prompt_rows, o.tp);
         mine.batch_ffn = @intFromBool(batch_ffn);
         own.shared.enabled = batch_ffn;
+        // both ranks load the same memory, or neither does
+        if (mem_file) |b| std.crypto.hash.sha2.Sha256.hash(b, &mine.memory, .{});
         own.link = try tp.Session.open(gpa, io, ctx.d, .{ .rank = o.rank, .master = o.master, .master_port = o.master_port, .device = @intCast(ctx.device) }, mine);
     }
     errdefer if (own.link) |l| l.close();
@@ -117,6 +130,15 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     // a stream may hold its prompt and reply and a verify window past them
     own.m = try model.Model.init(gpa, ctx.d, own.s, &own.w, &own.k, prompt_rows, @intCast(o.context + window_rows), o.tp == 2);
     errdefer own.m.deinit();
+    if (mem_file != null or dump_dir != null) {
+        const id = try memory.ident(gpa, io, dir);
+        if (mem_file) |b| {
+            try memory.load(gpa, &own.m, b, id);
+            const x = own.m.mem.?;
+            std.log.info("ernie5_5: memory of {d} rows in {d} DSA layers loaded, sha256 {s}", .{ x.count, x.layers, std.fmt.bytesToHex(x.digest, .lower) });
+        }
+        if (dump_dir) |d| own.m.dump = try memory.dumping(gpa, io, d, id);
+    }
     if (own.link) |l| own.m.peer = l.peer();
     if (o.tp == 2) own.m.bf16_prompt = @import("qmmf_bf16.zig").serving(&own.k.lane, ctx.d);
     if (o.tp == 2) own.m.bulk = @import("qmmf_bulk.zig").Bulk.serving(&own.k.lane, ctx);

@@ -4,6 +4,7 @@ const model = @import("model.zig");
 const halves = @import("halves.zig");
 const draft_halves = @import("draft_halves.zig");
 const snap = @import("snap.zig");
+const memory = @import("memory.zig");
 const tp = @import("tp.zig");
 
 /// A request's refusal: rank 0's model refuses the same rows the same way, before either rank's sums meet.
@@ -76,9 +77,12 @@ pub fn loop(gpa: std.mem.Allocator, m: *model.Model, link: *tp.Session, chain: ?
             .greedy => |r| halves.feed(m, try at(&streams, r.id), r.ids) catch |e| if (!refused(e)) return e,
             .rewind => |o| m.rewind(try at(&streams, o.id), o.len) catch |e| if (!refused(e)) return e,
             .save => |o| {
-                const k = snap.save(gpa, m, try at(&streams, o.id), o.at) catch null;
+                const st = try at(&streams, o.id);
+                const k = snap.save(gpa, m, st, o.at) catch null;
                 if (try link.agree(m.s, k != null)) {
                     try kept.put(gpa, o.sid, k.?);
+                    // mERNIE: this rank's copy of the DSA rows, to compare with rank 0's
+                    memory.dump(gpa, m, st, k.?, o.sid, 1, null);
                 } else if (k) |x| snap.drop(gpa, x);
             },
             .restore => |o| {
