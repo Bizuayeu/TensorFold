@@ -18,7 +18,8 @@ pub fn cases(comptime Case: type) []const Case {
         .{ .name = "TF_ERNIE55_MEMORY", .raw = "memory/s1.mem", .n = 0 },
         .{ .name = "TF_ERNIE55_MEMORY_DUMP", .raw = "memory", .n = 0 },
         .{ .name = "TF_ERNIE55_MEMORY_ALPHA", .raw = "0.5", .n = 4602678819172646912 },
-        .{ .name = "TF_ERNIE55_MEMORY_LAYERS", .raw = "7,14", .n = 2 },
+        .{ .name = "TF_ERNIE55_MEMORY_LAYERS", .raw = "7,14", .n = 3 },
+        .{ .name = "TF_ERNIE55_MEMORY_LAYERS", .raw = "42", .n = 32 },
         .{ .name = "TF_ERNIE55_MEMORY_OFFSET", .raw = "0", .n = 0 },
         .{ .name = "TF_ERNIE55_MEMORY_OFFSET", .raw = "420", .n = 420 },
     };

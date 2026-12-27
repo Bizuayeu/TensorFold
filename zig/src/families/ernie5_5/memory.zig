@@ -185,18 +185,13 @@ pub fn settings(on: bool) !Settings {
     var set: Settings = .{};
     set.alpha = try env.read(f32, alpha_env, set.alpha);
     set.offset = try env.read(?u32, offset_env, null);
-    if (try env.list(layers_env)) |text| {
+    // the setting's words are the release's DSA layers: bit i of its value names words[i]'s layer
+    if (try env.read(?u64, layers_env, null)) |picked| {
+        const words = env.rule(layers_env).words;
         var bits: u64 = 0;
-        var it = std.mem.tokenizeScalar(u8, text, ',');
-        while (it.next()) |w| {
-            const t = std.mem.trim(u8, w, " ");
-            if (t.len == 0) continue;
-            const l = std.fmt.parseInt(u6, t, 10) catch {
-                std.log.err("{s}=\"{s}\": expected {s}", .{ layers_env, text, env.rule(layers_env).forms });
-                return error.InvalidEnvironment;
-            };
-            bits |= @as(u64, 1) << l;
-        }
+        for (words, 0..) |w, i| if ((picked >> @intCast(i)) & 1 != 0) {
+            bits |= @as(u64, 1) << try std.fmt.parseInt(u6, w, 10);
+        };
         set.layers = bits;
     }
     if (!on and (env.rawText(alpha_env) != null or env.rawText(offset_env) != null or set.layers != null)) {
