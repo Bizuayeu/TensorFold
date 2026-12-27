@@ -515,12 +515,18 @@ pub fn build(b: *std.Build) void {
         .optimize = .debug,
     }) });
     b.step("test-comb-host", "Comb topology, target acceptance and allocation failure without a GPU").dependOn(&b.addRunArtifact(comb_tests).step);
+    const disk_canon = @import("zig/build/cuda_engines.zig").canonModule(b, b.graph.host, .debug);
     const disk_cpu = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("zig/src/glm_disk_tests.zig"),
         .target = b.graph.host,
         .optimize = .debug,
         .link_libc = true,
-        .imports = &.{.{ .name = "lanes", .module = lanes_cpu }},
+        .imports = &.{
+            .{ .name = "lanes", .module = lanes_cpu },
+            .{ .name = "glm_dsa_config", .module = b.createModule(.{ .root_source_file = b.path("zig/src/families/glm_dsa/config.zig"), .target = b.graph.host, .optimize = .debug }) },
+            .{ .name = "canon", .module = disk_canon },
+            .{ .name = "mesh", .module = @import("zig/build/mesh.zig").module(b, b.graph.host, .debug, disk_canon) },
+        },
     }) });
     const learn_recovery = b.step("test-learn-recovery", "CPU learned-state recovery and admission tests");
     for (@import("zig/build/shard_helper.zig").attach(b, learn_recovery, disk_cpu, 4)) |run| test_step.dependOn(&run.step);

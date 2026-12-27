@@ -37,6 +37,7 @@ pub fn steps(b: *std.Build, draft_ids: *std.Build.Module, all: *std.Build.Step) 
             .{ .name = "tp", .module = @import("tp.zig").moduleWith(b, host, .debug, cuda, verbs) },
             .{ .name = "engine_api", .module = mods.api },
             .{ .name = "glm_dsa_config", .module = glm_dsa_config },
+            .{ .name = "kernel_options", .module = cuda.import_table.get("kernel_options").? }, // the stored cache rows' images
             .{ .name = "canon", .module = canon },
             .{ .name = "mesh", .module = @import("mesh.zig").module(b, host, .debug, canon) }, // over that one canon
             .{ .name = "tp", .module = @import("tp.zig").module(b, host, .debug, cuda) },
