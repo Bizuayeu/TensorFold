@@ -1,6 +1,8 @@
-//! TF_ERNIE55_MEMORY_MERGE: add (default) adds a separate read, share uses one softmax with the stream and sink.
-
-// TF_ERNIE55_MEMORY_DUMP writes kept DSA rows to a folder. TF_ERNIE55_MEMORY loads one file at startup.
+//! TF_ERNIE55_MEMORY_DUMP writes the DSA rows of each kept state of at most `max_rows` positions to a folder.
+//! TF_ERNIE55_MEMORY selects one file to validate against the model and its folder and load at startup.
+//! In selected DSA layers, each query attends to memory rows alongside the stream rows.
+//! TF_ERNIE55_MEMORY_MERGE defaults to add, which adds alpha times the separately normalized memory output.
+//! With share, memory rows, stream rows and the sink share one softmax. Alpha multiplies the memory rows' weights.
 const std = @import("std");
 const cuda = @import("cuda");
 const profile = @import("profile");
