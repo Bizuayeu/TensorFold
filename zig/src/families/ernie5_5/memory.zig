@@ -210,9 +210,11 @@ pub fn settings(on: bool) !Settings {
 pub fn digestWith(bytes: []const u8, set: Settings) [32]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     h.update(bytes);
+    const layers: u64 = set.layers orelse 0;
+    const offset: u32 = set.offset orelse std.math.maxInt(u32);
     h.update(std.mem.asBytes(&set.alpha));
-    h.update(std.mem.asBytes(&(set.layers orelse 0)));
-    h.update(std.mem.asBytes(&(set.offset orelse std.math.maxInt(u32))));
+    h.update(std.mem.asBytes(&layers));
+    h.update(std.mem.asBytes(&offset));
     var out: [32]u8 = undefined;
     h.final(&out);
     return out;
