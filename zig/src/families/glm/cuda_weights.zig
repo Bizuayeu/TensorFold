@@ -20,9 +20,9 @@ const mul1 = @import("cuda_mul1_load.zig");
 const glue = @import("cuda_glue.zig");
 const tfq6 = @import("cuda_tfq6.zig");
 const Tensor = core.checkpoint.Tensor;
-/// Tensor names' prefix: GLM-5.3-Flash's text model in its multimodal checkpoint, or full GLM-5.3's.
+/// Tensor names' prefix: a text model in its multimodal checkpoint (GLM-5.3-Flash, GLM-5.4), or full GLM-5.3's.
 pub fn prefixOf(c: *const cfg.Config) []const u8 {
-    return if (c.dsa) "model." else "model.language_model.";
+    return if (c.dsa and c.loop.body == 0) "model." else "model.language_model.";
 }
 /// A hyper-connection site: fn bf16 [s (s + 2)][s d], base and scale widened to fp32.
 pub const Hc = struct { fn_w: u64, base: u64, scale: u64 };
@@ -37,7 +37,7 @@ pub const Layer = struct { index: u32, attn_hc: Hc, ffn_hc: Hc, in_norm: glue.No
 pub const MtpLoad = enum { none, draft_only, full };
 
 /// The MTP head (weights.MTPW): norms, eh_proj, a DSA + MoE layer (NVFP4 experts), shared_head.norm, draft head.
-pub const Mtp = struct { enorm: u64, hnorm: u64, eh: u64, norm: u64, layer: Layer, draft: @import("cuda_tfq3.zig").DraftHead };
+pub const Mtp = struct { enorm: u64, hnorm: u64, eh: projection.Proj, norm: u64, layer: Layer, draft: @import("cuda_tfq3.zig").DraftHead };
 
 /// The kernels a load runs: affine4_pack's tf_pack_dense, the FP8 lane, and the MTP head's quantizers and 4-bit tiling.
 pub const Tools = struct { pack_dense: cuda.Function, lane: *const cuda.qmmf.Lane, quant: ?*const quant.Kernels = null, q4: ?*const q4.Kernels = null, mul1: ?*@import("cuda_mul1.zig").Runtime = null };
@@ -54,6 +54,7 @@ pub const Weights = struct {
     head: projection.Proj = .{ .bf16 = 0 }, // [share.vocab][dims]: bf16, or MXFP8 for the lane
     mtp: ?Mtp = null,
     draft_head: ?@import("cuda_tfq3.zig").DraftHead = null, // standalone draft head when MTP layer is skipped
+    loop_gates: [2]u64 = @splat(0), // GLM-5.4: each loop cycle's gate, [hidden weights | bias] bf16 (cuda_loop)
     rope_inv: u64 = 0, // full GLM-5.3's roped dims' fp32 frequencies, every layer's (cuda_dsa_load)
     tfq3: ?*@import("cuda_tfq3.zig").Store = null,
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
@@ -269,9 +270,10 @@ const Loader = struct {
     fn dense(L: *Loader, i: u32) !mlp.Layer {
         const c = &L.w.config;
         if (c.exl3_mul1) {
-            const gu = try mul1.pair(L, "layers.{d}.mlp.gate_proj", "layers.{d}.mlp.up_proj", .{i}, c.hidden, c.dense_inter, c.dense_inter);
-            const down = try mul1.single(L, "layers.{d}.mlp.down_proj", .{i}, c.dense_inter, c.hidden);
-            return .{ .w = .{ .exl3 = .{ .gu = gu.exl3_pair, .down = down } }, .width = c.dense_inter, .dims = c.hidden, .limit = c.swiglu_limit };
+            const s = L.w.share.dense;
+            const gu = try mul1.pairCut(L, "layers.{d}.mlp.gate_proj", "layers.{d}.mlp.up_proj", .{i}, c.hidden, c.dense_inter, s);
+            const down = try mul1.cut(L, "layers.{d}.mlp.down_proj", .{i}, c.dense_inter, c.hidden, s, .{ .lo = 0, .hi = c.hidden });
+            return .{ .w = .{ .exl3 = .{ .gu = gu.exl3_pair, .down = down } }, .width = s.len(), .dims = c.hidden, .limit = c.swiglu_limit };
         }
         const s = L.w.share.dense;
         const d = c.hidden;
@@ -394,8 +396,8 @@ const Loader = struct {
         const sh = L.w.share.shared;
         const sw: []const formats.Format = &.{ .bf16, .fp8_pb, .mxfp8 };
         const gu_parts = [_]formats.Part{ .{ .rel = "mlp.shared_experts.gate_proj", .rows = .{ sh.lo, sh.hi } }, .{ .rel = "mlp.shared_experts.up_proj", .rows = .{ sh.lo, sh.hi } } };
-        const gu = if (c.exl3_mul1) try mul1.pair(L, "layers.{d}.mlp.shared_experts.gate_proj", "layers.{d}.mlp.shared_experts.up_proj", .{i}, d, c.shared_inter, c.shared_inter) else try formats.cutProj(L, L.prefix, i, &gu_parts, sw, "layers.{d}.moe.shared.gu");
-        const sd: projection.Proj = if (c.exl3_mul1) .{ .exl3 = try mul1.single(L, "layers.{d}.mlp.shared_experts.down_proj", .{i}, c.shared_inter, d) } else try formats.cutProj(L, L.prefix, i, &.{.{ .rel = "mlp.shared_experts.down_proj", .cols = .{ sh.lo, sh.hi } }}, sw, "layers.{d}.moe.shared.down");
+        const gu = if (c.exl3_mul1) try mul1.pairCut(L, "layers.{d}.mlp.shared_experts.gate_proj", "layers.{d}.mlp.shared_experts.up_proj", .{i}, d, c.shared_inter, sh) else try formats.cutProj(L, L.prefix, i, &gu_parts, sw, "layers.{d}.moe.shared.gu");
+        const sd: projection.Proj = if (c.exl3_mul1) .{ .exl3 = try mul1.cut(L, "layers.{d}.mlp.shared_experts.down_proj", .{i}, c.shared_inter, d, sh, .{ .lo = 0, .hi = d }) } else try formats.cutProj(L, L.prefix, i, &.{.{ .rel = "mlp.shared_experts.down_proj", .cols = .{ sh.lo, sh.hi } }}, sw, "layers.{d}.moe.shared.down");
         return .{
             .router = router,
             .bias = bias,
@@ -485,8 +487,8 @@ fn recipeTable(r: *const core.modelopt.Recipes) ?*const core.modelopt.Recipes {
 /// weights.load: embedding, layers, final norm, head rows (bf16, MXFP8), and optional MTP head (`mtp_load`).
 pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, mtp_load: MtpLoad) !Weights {
     if (@import("cuda_tfq3.zig").isTfq3(gpa, io, dir)) return @import("cuda_tfq3.zig").loadWeights(gpa, io, d, stream, tools, dir, c, share, layers, mtp_load);
-    if (c.exl3_mul1 and share.world != 1) return error.Mul1NeedsSingleRank;
-    if (c.exl3_mul1 and (mtp_load == .draft_only or (mtp_load == .full and c.mtp > 0))) return error.Mul1MtpNotLoaded;
+    if (c.exl3_mul1 and !c.dsa and share.world != 1) return error.Mul1NeedsSingleRank; // KDA's fused qkv is not cut
+    if (c.exl3_mul1 and !c.dsa and (mtp_load == .draft_only or (mtp_load == .full and c.mtp > 0))) return error.Mul1MtpNotLoaded;
     var w: Weights = .{ .gpa = gpa, .config = c, .share = share };
     errdefer w.deinit();
     const prefix = prefixOf(&c);
@@ -510,11 +512,12 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: c
     try L.whole(embedding, .bf16);
     w.embed = try L.put("embed", .{});
     w.norm = try L.norm("norm.weight", .{}, "norm");
+    try @import("cuda_loop.zig").loadGates(&L, io, dir);
     const vocab: formats.Part = .{ .rel = "lm_head", .rows = .{ share.vocab.lo, share.vocab.hi } };
     if (c.exl3_mul1) {
         L.ck = &head_ck;
         L.prefix = "";
-        w.head = .{ .exl3 = try mul1.single(&L, "lm_head", .{}, c.hidden, c.vocab) };
+        w.head = .{ .exl3 = try mul1.cut(&L, "lm_head", .{}, c.hidden, c.vocab, .{ .lo = 0, .hi = c.hidden }, share.vocab) };
         L.ck = &ck;
         L.prefix = prefix;
     } else w.head = try formats.cut(&L, &head_ck, &.{"lm_head"}, &.{vocab}, &.{ .bf16, .mxfp8 }, "head", .{});
@@ -535,7 +538,7 @@ test "Weights.draftHead serves standalone draft_head without loading MTP layer w
     w.draft_head = .{ .bf16 = .{ .w = 0x1000, .n = 77440, .k = 4096 } };
     try std.testing.expectEqual(@as(usize, 77440), w.draftHead().?.outputs());
     w.draft_head = null;
-    w.mtp = .{ .enorm = 0, .hnorm = 0, .eh = 0, .norm = 0, .layer = undefined, .draft = .{ .bf16 = .{ .w = 0x2000, .n = 154880, .k = 4096 } } };
+    w.mtp = .{ .enorm = 0, .hnorm = 0, .eh = .{ .bf16 = 0 }, .norm = 0, .layer = undefined, .draft = .{ .bf16 = .{ .w = 0x2000, .n = 154880, .k = 4096 } } };
     try std.testing.expectEqual(@as(usize, 154880), w.draftHead().?.outputs());
 }
 

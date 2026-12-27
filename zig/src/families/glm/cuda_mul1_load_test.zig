@@ -129,3 +129,56 @@ test "GLM EXL3: composed mul1 projections retain both independent rotations and 
     try testing.expectEqual(@as(u32, 128), p[1].n);
     try testing.expectEqual(@as(u32, 10), p[1].halves);
 }
+
+/// The weight's device tiles against the stored matrix, block by block, from stored input `klo` and output `nlo`.
+fn compareCut(m: *Mock, s: Shape, w: cuda.exl3.Weight, klo: usize, nlo: usize) !void {
+    const t = (try m.get("{s}.trellis", .{s.name})).bytes;
+    const up = try uploaded(m, w.trellis);
+    const tile = @as(usize, w.halves) * 16;
+    try testing.expectEqual(@as(usize, w.k / 16) * (w.n / 16) * tile, up.len);
+    for (0..w.k / 16) |kt| for (0..w.n / 16) |nt| {
+        const at = (kt * w.stride_k + (nt / 8) * w.stride_nb) * 4 + (nt % 8) * tile;
+        const from = ((klo / 16 + kt) * (s.n / 16) + nlo / 16 + nt) * tile;
+        if (!std.mem.eql(u8, up[at..][0..tile], t[from..][0..tile])) return error.Mul1Mismatch;
+    };
+    const su = (try m.get("{s}.suh", .{s.name})).bytes;
+    const sv = (try m.get("{s}.svh", .{s.name})).bytes;
+    try testing.expectEqualSlices(u8, su[klo * 2 ..][0 .. w.k * 2], try uploaded(m, w.suh));
+    try testing.expectEqualSlices(u8, sv[nlo * 2 ..][0 .. w.n * 2], try uploaded(m, w.svh));
+}
+
+test "GLM-5.4 pack: three ranks' cuts cover each mul1 projection once, every stored tile and scale in its place" {
+    const Span = @import("cuda_shard.zig").Span;
+    const Share = @import("cuda_shard.zig").Share;
+    const c: @import("config.zig").Config = .{ .dsa = true, .exl3 = true, .exl3_mul1 = true, .head_unit = 128, .hidden = 6144, .dense_inter = 12288, .moe_inter = 2048, .shared_inter = 2048, .mla_heads = 64, .kda_heads = 0, .vocab = 154880 };
+    const whole: Span = .{ .lo = 0, .hi = 256 };
+    var m: Mock = .init(testing.allocator);
+    defer m.deinit();
+    const out: Shape = .{ .name = "out", .k = 256, .n = 2048 };
+    const in: Shape = .{ .name = "in", .k = 2048, .n = 256 };
+    try synth(&m, out);
+    try synth(&m, in);
+    var at: usize = 0;
+    for (0..3) |rank| {
+        const s = (try Share.of(&c, rank, 3)).shared;
+        try testing.expectEqual(at, s.lo);
+        at = s.hi;
+        const w = try load.cut(&m, "{s}", .{out.name}, out.k, out.n, whole, s);
+        try compareCut(&m, out, w, 0, s.lo);
+        try testing.expectError(error.Mul1Mismatch, compareCut(&m, out, w, 0, if (s.lo == 0) 128 else s.lo - 128));
+        try compareCut(&m, in, try load.cut(&m, "{s}", .{in.name}, in.k, in.n, s, whole), s.lo, 0);
+    }
+    try testing.expectEqual(@as(usize, 2048), at);
+    try testing.expectError(error.Exl3Shape, load.cut(&m, "{s}", .{out.name}, out.k, out.n, whole, .{ .lo = 0, .hi = 704 })); // half a block
+    try testing.expectError(error.Exl3Shape, load.cut(&m, "{s}", .{out.name}, out.k, out.n, whole, .{ .lo = 0, .hi = 2176 }));
+}
+
+test "GLM-5.4 pack: kv_a's 576 outputs load from their 640 stored ones" {
+    var m: Mock = .init(testing.allocator);
+    defer m.deinit();
+    try synth(&m, .{ .name = "q_a", .k = 256, .n = 2048 });
+    try synth(&m, .{ .name = "kv_a", .k = 256, .n = 640 });
+    const p = (try load.pair(&m, "q_a", "kv_a", .{}, 256, 2048, 576)).exl3_pair;
+    try testing.expectEqual(@as(u32, 2048), p[0].n);
+    try testing.expectEqual(@as(u32, 640), p[1].n);
+}

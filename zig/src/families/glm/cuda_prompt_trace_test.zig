@@ -9,8 +9,8 @@ const Fake = struct {
     var live: usize = 0;
     var fail: usize = std.math.maxInt(usize);
     var bad_elapsed = false;
-    var times: [4096]f32 = undefined;
-    var streams: [4096]usize = undefined;
+    var times: [8192]f32 = undefined;
+    var streams: [8192]usize = undefined;
     var clocks: [3]f32 = .{ 0, 0, 0 };
     var records: usize = 0;
     var syncs: usize = 0;
@@ -199,7 +199,7 @@ test "GLM prompt profile: four startup traces create no events for prompts after
     }
     try t.expectEqual(@as(usize, 5104), prof.Prof.promptCapacity(45, 3));
     try t.expectEqual(@as(usize, 10208), 2 * prof.Prof.promptCapacity(45, 3));
-    try t.expectEqual(@as(usize, 4 * (513 + 2 * 64)), Fake.count);
+    try t.expectEqual(@as(usize, 4 * (prof.max_marks + 1 + 2 * 64)), Fake.count);
     const created = Fake.count;
     Fake.fail = created;
     const widths = [_]usize{ 64, 256, 1024, 2048 };

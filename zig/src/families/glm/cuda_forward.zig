@@ -241,7 +241,7 @@ pub const Forward = struct {
         try glue.hcPre(f.set(), f.stream, b.x, hc.fn_w, hc.base, hc.scale, norm, b.normed, b.xs, b.post, b.comb, b.hcpart, c.eps, c.hc_eps, c.sinkhorn, rows, c.hidden, c.hc);
     }
 
-    fn post(f: *const Forward, r: Rank, rows: usize) !void {
+    pub fn post(f: *const Forward, r: Rank, rows: usize) !void {
         const stamp = prof_mod.span(f.prof, f.stream, .glue);
         defer stamp.end();
         const c = &r.w.config;
@@ -280,7 +280,7 @@ pub const Forward = struct {
     }
 
     /// A prompt chunk's indexer rows split across the ranks (index_split) over NCCL; in-process ranks pick every row.
-    fn indexSplit(f: *const Forward, r: Rank) ?sparse.Split {
+    pub fn indexSplit(f: *const Forward, r: Rank) ?sparse.Split {
         if (!f.index_split or !r.b.prefill) return null;
         return switch (f.exchange) {
             .local => null,
@@ -383,10 +383,14 @@ pub const Forward = struct {
         const stamp = prof_mod.span(f.prof, f.stream, .glue);
         defer stamp.end();
         const c = &r.w.config;
-        const layers = r.w.layers;
+        const l = r.w.layers[pieces_mod.layerOf(f, j)];
         try f.postRows(r, lo, hi, g, own);
-        if (site == .mixer) return f.preRows(r, layers[j].ffn_hc, layers[j].post_norm, lo, hi);
-        if (j + 1 < layers.len) return f.preRows(r, layers[j + 1].attn_hc, layers[j + 1].in_norm, lo, hi);
+        if (site == .mixer) return f.preRows(r, l.ffn_hc, l.post_norm, lo, hi);
+        if (c.loop.body > 0) try @import("cuda_loop.zig").passed(f, r, j, lo, hi);
+        if (j + 1 < pieces_mod.passes(f)) {
+            const next = r.w.layers[pieces_mod.layerOf(f, j + 1)];
+            return f.preRows(r, next.attn_hc, next.in_norm, lo, hi);
+        }
         try glue.streamMean(f.set(), f.stream, r.b.x + lo * c.hc * c.hidden * 2, r.b.hidden + lo * c.hidden * 2, hi - lo, c.hidden, c.hc);
     }
 
@@ -447,7 +451,7 @@ pub const Forward = struct {
         // overlap.Overlap.begin: pieced with two pieces or more, and split takes a chunk of one piece too
         var taps_finished = false;
         if (pieces > 1 or (pieces == 1 and f.splits(R))) {
-            try f.pieced(f.pieces.?, R, cut[0..pieces]);
+            if (c.loop.body > 0) try @import("cuda_loop.zig").pieced(f, f.pieces.?, R, cut[0..pieces]) else try f.pieced(f.pieces.?, R, cut[0..pieces]);
             if (f.taps) |t| {
                 const p = f.pieces.?;
                 if (p.tap_overlap != null) {
@@ -455,7 +459,7 @@ pub const Forward = struct {
                     taps_finished = true;
                 } else try f.shareTaps(f.stream, t, cut[0..pieces]);
             }
-        } else try f.whole(R);
+        } else if (c.loop.body > 0) try @import("cuda_loop.zig").whole(f, R) else try f.whole(R);
         if (!taps_finished) try f.finish(R, head);
         if (f.prof) |p| p.mark(f.stream, .head);
     }
@@ -562,7 +566,7 @@ pub const Forward = struct {
             try glue.rmsnorm(f.set(), f.stream, b.me, D, m.enorm, b.mcat, 2 * D, null, c.eps, n, D);
             try glue.rmsnorm(f.set(), f.stream, b.hin, D, m.hnorm, b.mcat + D * 2, 2 * D, null, c.eps, n, D);
             const projection_stamp = trace.span(f.stream, .mtp_projection);
-            try b16.matmul(f.set(), f.stream, b.mcat, 2 * D, m.eh, b.mx, b.kda.mm_part, n, D, 2 * D, false);
+            try projection.matmul(f.set(), f.stream, m.eh, b.mcat, 2 * D, b.mx, b.kda.mm_part, n, D, 2 * D, false);
             projection_stamp.end();
             try glue.rmsnormBy(f.set(), f.stream, b.mx, D, m.layer.in_norm, b.normed, D, b.xs, c.eps, n, D);
             const nch = @min(latent.chunksFor(r.st.mtp_len + n), b.nch);

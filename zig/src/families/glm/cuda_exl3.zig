@@ -36,6 +36,13 @@ pub fn halves(last: usize) ?u32 {
     return @intCast(k2);
 }
 
+/// `halves` for codebook `book`: the grouped kernels decode mul1 at every half step too.
+pub fn halvesOf(last: usize, book: Codebook) ?u32 {
+    if (book != .mul1) return halves(last);
+    if (last % 8 != 0 or last / 8 < min_k2 or last / 8 > max_k2) return null;
+    return @intCast(last / 8);
+}
+
 /// A JSON number as f64, or null.
 fn number(v: std.json.Value) ?f64 {
     return switch (v) {
@@ -58,6 +65,8 @@ pub fn admit(gpa: std.mem.Allocator, config_json: []const u8, why: *modelopt.Why
     };
     const book = q.get("codebook") orelse std.json.Value{ .null = {} };
     if (book == .string and std.mem.eql(u8, book.string, "mul1")) { // before its widths: 2.05 bpw is not the reason
+        const t = parsed.value.object.get("model_type") orelse std.json.Value{ .null = {} };
+        if (t == .string and std.mem.eql(u8, t.string, @import("config_loop.zig").model_type)) return; // GLM-5.4: text only
         why.set("{s}", .{mul1_refusal});
         return error.UnsupportedQuant;
     }
@@ -125,9 +134,13 @@ fn uniform(k2s: []const i32) u32 {
 
 /// Why trellis `t` of a K x N projection is not one the kernels read, or null when it is.
 pub fn refusal(t: core.checkpoint.Tensor, k: usize, n: usize) ?[]const u8 {
+    return refusalOf(t, k, n, .mcg);
+}
+
+fn refusalOf(t: core.checkpoint.Tensor, k: usize, n: usize, book: Codebook) ?[]const u8 {
     if (t.dtype != .i16 or t.rank != 3) return "not an int16 trellis [K/16, N/16, 16 * bits]";
     if (t.dim(0) != k / 16 or t.dim(1) != n / 16) return "its tiles do not cover the projection's K x N";
-    if (halves(t.dim(2)) == null) return "a width other than 1 to 8 whole bits (16 to 128 int16 a tile)";
+    if (halvesOf(t.dim(2), book) == null) return "a width other than 1 to 8 whole bits (16 to 128 int16 a tile)";
     if (t.bytes.len != t.numel() * 2) return "its bytes do not match its shape";
     return null;
 }
@@ -169,11 +182,11 @@ pub fn loadAs(L: anytype, i: u32, count: usize, dims: usize, inter: usize, cut: 
         const mine = k2s[pi * count ..][0..count];
         for (0..count, mine) |e, *k2| {
             const t = try L.get("layers.{d}.mlp.experts.{d}." ++ proj ++ ".trellis", .{ i, e });
-            if (refusal(t, m.k, m.n)) |why| {
+            if (refusalOf(t, m.k, m.n, book)) |why| {
                 std.log.err("{s}: {s} (shape {any}); GLM's CUDA experts read trellises of 1 to 8 bits", .{ L.last, why, t.shape[0..t.rank] });
                 return error.UnreadableExl3;
             }
-            const h = halves(t.dim(2)).?;
+            const h = halvesOf(t.dim(2), book).?;
             const tile = tileBytes(h);
             const marker = (if (book == .mul1) L.get("layers.{d}.mlp.experts.{d}." ++ proj ++ ".mul1", .{ i, e }) else L.get("layers.{d}.mlp.experts.{d}." ++ proj ++ ".mcg", .{ i, e })) catch return error.UnreadableExl3;
             if (marker.dtype != .i32 or marker.numel() != 1 or marker.bytes.len != 4 or

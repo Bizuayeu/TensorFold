@@ -1,4 +1,4 @@
-//! Contract gates for mul1 4-bit prompt GEMMs (tf_exl3_prompt_gu_mul1, tf_exl3_prompt_down_mul1) with controls.
+//! Contract gates for the mul1 prompt GEMMs (tf_exl3_prompt_gu_mul1, _down_mul1 at 4 bits; _k4, _k5) with controls.
 const std = @import("std");
 const cuda = @import("cuda");
 const core = @import("core");
@@ -49,6 +49,7 @@ const PromptDown = struct {
     f: cuda.Function,
     router: cuda.grouped.Router,
     control: bool,
+    halves: usize = 8, // half-bits a value
     shape: c.Shape = undefined,
     xd: []u16 = &.{},
     pick: []i32 = &.{},
@@ -86,7 +87,7 @@ const PromptDown = struct {
     fn kernel(self: *PromptDown) g.Kernel {
         return .{
             .spec = .{
-                .name = if (self.control) "control: tf_exl3_prompt_down_mul1 with svh_d scaled 1.5x" else "cuda exl3 prompt down tf_exl3_prompt_down_mul1 (4-bit mul1)",
+                .name = if (self.halves == 8) (if (self.control) "control: tf_exl3_prompt_down_mul1 with svh_d scaled 1.5x" else "cuda exl3 prompt down tf_exl3_prompt_down_mul1 (4-bit mul1)") else if (self.control) "control: tf_exl3_prompt_down_mul1_k5 with svh_d scaled 1.5x" else "cuda exl3 prompt down tf_exl3_prompt_down_mul1_k5 (2.5-bit mul1)",
                 .accum = .f32,
                 .depth = matDepth,
                 .ops = 4,
@@ -131,7 +132,7 @@ const PromptDown = struct {
             v.* = @bitCast(@as(f16, @floatCast(@as(f32, @floatCast(@as(f16, @bitCast(v.*)))) * 1.5)));
         };
         var tp: [experts]u64 = undefined;
-        const words = (shape.k / 16) * (shape.n / 16) * 8 * 8;
+        const words = (shape.k / 16) * (shape.n / 16) * 8 * self.halves;
         for (&self.trellis, &tp) |*t, *p| {
             t.* = try a.alloc(i16, words);
             if (fill == .stress) {
@@ -180,7 +181,7 @@ const PromptDown = struct {
         var wq: [experts][]f16 = undefined;
         for (0..experts) |e| {
             wq[e] = try a.alloc(f16, k * n);
-            fmt.unpack(.{ .halves = 8 }, .mul1, self.trellis[e], k / 16, n / 16, wq[e]);
+            fmt.unpack(.{ .halves = @intCast(self.halves) }, .mul1, self.trellis[e], k / 16, n / 16, wq[e]);
         }
         defer for (wq) |w| a.free(w);
         const ypre = try a.alloc(f64, n);
@@ -236,6 +237,7 @@ const PromptGu = struct {
     f: cuda.Function,
     router: cuda.grouped.Router,
     control: bool,
+    halves: usize = 8, // half-bits a value
     shape: c.Shape = undefined,
     xg: []u16 = &.{},
     xu: []u16 = &.{},
@@ -289,7 +291,7 @@ const PromptGu = struct {
     fn kernel(self: *PromptGu) g.Kernel {
         return .{
             .spec = .{
-                .name = if (self.control) "control: tf_exl3_prompt_gu_mul1 with gate/up svh swapped" else "cuda exl3 prompt gate/up tf_exl3_prompt_gu_mul1 (4-bit mul1)",
+                .name = if (self.halves == 8) (if (self.control) "control: tf_exl3_prompt_gu_mul1 with gate/up svh swapped" else "cuda exl3 prompt gate/up tf_exl3_prompt_gu_mul1 (4-bit mul1)") else if (self.control) "control: tf_exl3_prompt_gu_mul1_k4 with gate/up svh swapped" else "cuda exl3 prompt gate/up tf_exl3_prompt_gu_mul1_k4 (2-bit mul1)",
                 .accum = .f32,
                 .depth = matDepth,
                 .ops = 8,
@@ -339,7 +341,7 @@ const PromptGu = struct {
         }
         var tgp: [experts]u64 = undefined;
         var tup: [experts]u64 = undefined;
-        const words = (shape.k / 16) * (shape.n / 16) * 8 * 8;
+        const words = (shape.k / 16) * (shape.n / 16) * 8 * self.halves;
         for (&self.tg, &self.tu, &tgp, &tup) |*g_, *u_, *gp, *up| {
             g_.* = try a.alloc(i16, words);
             u_.* = try a.alloc(i16, words);
@@ -400,8 +402,8 @@ const PromptGu = struct {
         for (0..experts) |e| {
             wg[e] = try a.alloc(f16, k * n);
             wu[e] = try a.alloc(f16, k * n);
-            fmt.unpack(.{ .halves = 8 }, .mul1, self.tg[e], k / 16, n / 16, wg[e]);
-            fmt.unpack(.{ .halves = 8 }, .mul1, self.tu[e], k / 16, n / 16, wu[e]);
+            fmt.unpack(.{ .halves = @intCast(self.halves) }, .mul1, self.tg[e], k / 16, n / 16, wg[e]);
+            fmt.unpack(.{ .halves = @intCast(self.halves) }, .mul1, self.tu[e], k / 16, n / 16, wu[e]);
         }
         defer for (wg, wu) |g_, u_| {
             a.free(g_);
@@ -476,8 +478,8 @@ pub const Set = struct {
     a: std.mem.Allocator,
     exl3_mod: cuda.Module,
     exp_mod: cuda.Module,
-    down: [2]PromptDown,
-    gu: [2]PromptGu,
+    down: [4]PromptDown,
+    gu: [4]PromptGu,
 
     pub fn init(gpu: check.Gpu, s: cuda.Stream, a: std.mem.Allocator, kernels: *std.ArrayList(g.Kernel)) !*Set {
         const self = try a.create(Set);
@@ -490,8 +492,10 @@ pub const Set = struct {
         const router = try cuda.grouped.Router.resolve(self.exp_mod);
         const f_down = try self.exl3_mod.function("tf_exl3_prompt_down_mul1");
         const f_gu = try self.exl3_mod.function("tf_exl3_prompt_gu_mul1");
-        for (&self.down, [_]bool{ false, true }) |*d, ctl| d.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f_down, .router = router, .control = ctl };
-        for (&self.gu, [_]bool{ false, true }) |*u, ctl| u.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f_gu, .router = router, .control = ctl };
+        const f_down5 = try self.exl3_mod.function("tf_exl3_prompt_down_mul1_k5"); // GLM-5.4's widths
+        const f_gu4 = try self.exl3_mod.function("tf_exl3_prompt_gu_mul1_k4");
+        for (&self.down, 0..) |*d, i| d.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = if (i < 2) f_down else f_down5, .router = router, .control = i % 2 == 1, .halves = if (i < 2) 8 else 5 };
+        for (&self.gu, 0..) |*u, i| u.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = if (i < 2) f_gu else f_gu4, .router = router, .control = i % 2 == 1, .halves = if (i < 2) 8 else 4 };
         errdefer self.deinitEntries();
         for (&self.down) |*d| try kernels.append(a, d.kernel());
         for (&self.gu) |*u| try kernels.append(a, u.kernel());

@@ -140,10 +140,17 @@ pub fn fill(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize,
 /// The block up to its out_proj (s.vn holds the expanded rows).
 pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, x: u64, x_stride: usize, rows: usize, pos: u64, host_pos: usize, nch: usize, part_rows: usize) !void {
     try prepareMode(k.set, stream, l, s, x, x_stride, rows, sparseRows(l, host_pos, rows), k.prof, false, k.columns);
+    windowMark(k, stream, .project);
     try attend(k, stream, l, c, s, 0, rows, pos, host_pos, nch, part_rows);
+    windowMark(k, stream, .attend);
     const stamp = prof.span(k.prof, stream, .projections);
     defer stamp.end();
     try latent.expandV(k.set, stream, s.ol, l.wv, s.vn, rows, l.heads, l.dv, l.lw);
+}
+
+/// A verify window's time so far belongs to `section`; prompt chunks have their own trace.
+pub fn windowMark(k: Kernels, stream: cuda.Stream, section: prof.Section) void {
+    if (k.prof) |p| if (!k.set.prompt) p.mark(stream, section);
 }
 
 /// Whether a sequence at `host_pos` has rows past the dense limit among its next `rows` (the sparse pass).
@@ -266,15 +273,13 @@ fn compactKv(set: glue.Set, l: Layer) bool {
     return if (set.mm) |mk| !mk.prompt_fixed_k else false;
 }
 
-/// One sequence's rows r0..r0 + rows at pos: latent and index keys written, dense then sparse attention into s.ol.
-pub fn attend(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, r0: usize, rows: usize, pos: u64, host_pos: usize, nch: usize, part_rows: usize) !void {
-    const set = k.set;
+/// The scratch from row r0: where one sequence's rows of a shared pass start.
+pub fn from(l: Layer, s: Scratch, r0: usize) Scratch {
     const ix = l.index;
-    const kw_rows = ix.d + ix.heads;
-    var v = s; // the scratch from row r0
+    var v = s;
     v.dp += r0 * (l.q_lora + l.row()) * 2;
     v.lat += r0 * l.row() * 2;
-    v.ikr += r0 * kw_rows * 2;
+    v.ikr += r0 * (ix.d + ix.heads) * 2;
     v.igr += r0 * ix.d * 4;
     v.q += r0 * l.heads * l.qHead() * 2;
     v.qa += r0 * l.heads * l.row() * 2;
@@ -284,6 +289,15 @@ pub fn attend(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, 
         v.tokens += r0 * ix.geom.width() * 4;
         v.counts += r0 * 4;
     }
+    return v;
+}
+
+/// One sequence's rows r0..r0 + rows at pos: latent and index keys written, dense then sparse attention into s.ol.
+pub fn attend(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, r0: usize, rows: usize, pos: u64, host_pos: usize, nch: usize, part_rows: usize) !void {
+    const set = k.set;
+    const ix = l.index;
+    const kw_rows = ix.d + ix.heads;
+    const v = from(l, s, r0);
     try writeKeys(k, stream, l, c, v, rows, pos);
     try ropeQueries(set, stream, l, v, rows, pos);
     const t, const tk = try tables(l, c);
@@ -410,7 +424,7 @@ fn writeKeys(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, r
 }
 
 /// The latent rows into the cache at pos; a roped row's key columns roped first (k_pe from dp, at pos + r).
-fn writeLatent(set: glue.Set, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, t: latent.Table, pos: u64, rows: usize) !void {
+pub fn writeLatent(set: glue.Set, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, t: latent.Table, pos: u64, rows: usize) !void {
     if (l.rope != 0) {
         const kpe: latent.RopeRows = .{ .x = s.dp + (l.q_lora + l.lw) * 2, .x_row = l.q_lora + l.row(), .x_head = 0, .out = s.lat + l.lw * 2, .o_row = l.row(), .o_head = 0 };
         try latent.rope(set, stream, kpe, rows, 1, pos, l.rope_inv);
@@ -419,7 +433,7 @@ fn writeLatent(set: glue.Set, stream: cuda.Stream, l: Layer, c: Caches, s: Scrat
 }
 
 /// A roped row's queries: each head's rope dims of q (past qk) roped at pos + r into qa past the latent.
-fn ropeQueries(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, rows: usize, pos: u64) !void {
+pub fn ropeQueries(set: glue.Set, stream: cuda.Stream, l: Layer, s: Scratch, rows: usize, pos: u64) !void {
     if (l.rope == 0) return;
     const q: latent.RopeRows = .{ .x = s.q + l.qk * 2, .x_row = l.heads * l.qHead(), .x_head = l.qHead(), .out = s.qa + l.lw * 2, .o_row = l.heads * l.row(), .o_head = l.row() };
     try latent.rope(set, stream, q, rows, l.heads, pos, l.rope_inv);
