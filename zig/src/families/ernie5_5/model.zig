@@ -264,7 +264,7 @@ pub const Model = struct {
         var dj: usize = 0; // the DSA layers before it, the memory's layer order
         for (m.plan.layers[0..li]) |l| dj += @intFromBool(l.attention == .dsa);
         const rb: usize = memory.rowBytes(m);
-        return .{ .rows = x.ptr + dj * x.count * rb, .count = x.count, .tok = x.tok, .cnt = x.cnt, .pos = if (x.pos == 0) 0 else x.pos + p0 * 4, .qm = x.qm, .om = x.om, .alpha = x.alpha };
+        return .{ .rows = x.ptr + dj * x.count * rb, .count = x.count, .tok = x.tok, .cnt = x.cnt, .pos = if (x.pos == 0) 0 else x.pos + p0 * 4, .qm = x.qm, .om = x.om, .alpha = x.alpha, .shared = x.shared };
     }
 
     /// mERNIE's memory rows on the device, read back before any row uses them.

@@ -203,43 +203,8 @@ pub const DsaBufs = struct {
     mem: ?MemBranch = null,
 };
 
-/// mERNIE's branch at a DSA layer: the attention's q over the memory's rows alone (its own softmax, the same sinks),
-/// expanded and added to the attention's o before VHA as bf16(o + alpha * o_mem).
-pub const MemBranch = struct {
-    rows: u64, // bf16 [count][kv_lora + rope]: this layer's memory rows, rope dims turned at positions 0 .. count - 1
-    count: usize,
-    tok: u64, // i32 [count]: 0 .. count - 1, every row's key list (chunksOn's w 0: one list for all rows)
-    cnt: u64, // i32 [rows]: count, for every row
-    pos: u64, // i32 [n]: the branch's q positions (each row's plus the offset); 0: the attention's q as it is
-    qm: u64, // bf16 [rows][heads][kv_lora + rope]: q with its rope dims turned at `pos`
-    om: u64, // bf16 [rows][heads][value]: the branch's output
-    alpha: f32,
-};
-
-/// The branch for hn heads of n rows: q (q_b's, [n][hn][nope + rope]) and qa (absorbed, [n][hn][kv_lora + rope]) as
-/// the attention had them; parts and ol as scratch (the attention is done with them); o ([n][hn][value]) added to.
-fn memoryBranch(k: Kernels, s: cuda.Stream, c: *const Config, x: MemBranch, inv: u64, q: u64, qa: u64, parts: cuda.mla.Partials, ol: u64, o: u64, wv: u64, sinks: u64, n: usize, hn: usize) !void {
-    const m = c.mla;
-    const kl: usize = m.kv_lora;
-    const row: usize = kl + m.rope;
-    const nope: usize = m.nope;
-    const qh: usize = nope + m.rope;
-    const vd: usize = m.value;
-    const nch = (x.count + chunk - 1) / chunk;
-    if (x.count == 0 or nch > dsaChunks()) return error.DsaShape;
-    var qm = qa;
-    if (x.pos != 0) {
-        // the latent columns as they are, the rope columns turned again at the branch's positions
-        qm = x.qm;
-        try k.copy2d(s, qa, row * 2, qm, row * 2, kl * 2, n * hn);
-        try k.mla.rope(s, .{ .x = q + nope * 2, .x_row = hn * qh, .x_head = qh, .out = qm + kl * 2, .o_row = hn * row, .o_head = row }, n, hn, x.pos, inv, 1);
-    }
-    const scale: f32 = @floatCast(1 / @sqrt(@as(f64, @floatFromInt(qh))));
-    try k.mla.chunksOn(s, qm, x.rows, x.tok, .{ .tokens = x.tok, .counts = x.cnt, .w = 0, .sparse = true }, parts, n, hn, nch, scale);
-    try k.mla.mergeSink(s, parts, sinks, ol, n, hn, nch);
-    try k.mla.expandV(s, ol, wv, x.om, n, hn, vd, kl);
-    try k.hca.memoryAdd(s, o, x.om, x.alpha, n * hn * vd);
-}
+pub const memory_attention = @import("memory_attention.zig");
+pub const MemBranch = memory_attention.MemBranch;
 
 /// The rows [first, first + count) of a call whose indexer scores and picks a rank makes: all, or its share at world 2.
 pub const Rows = struct { first: usize, count: usize };
@@ -324,11 +289,6 @@ pub fn dsaLists(x: DsaKernels, s: cuda.Stream, b: DsaBufs, n: usize) !void {
     try x.index.merge(s, b.picks, b.picked, b.pos, b.tok, b.cnt, .{ .rows = n, .k = window.topk, .w = list }, b.pages, b.pool_pages);
 }
 
-/// The sparse attention's chunks a full list takes.
-fn dsaChunks() usize {
-    return (window.topk + window.window + chunk - 1) / chunk;
-}
-
 /// A DSA block over h (bf16 [n][hidden]) into out, the stream's latent rows and index keys written by position.
 pub fn dsaAttention(k: Kernels, x: DsaKernels, s: cuda.Stream, c: *const Config, w: *const weights.Dsa, positions: u64, b: DsaBufs, h: u64, out: u64, p0: u64, n: usize) !void {
     const m = c.mla;
@@ -340,7 +300,6 @@ pub fn dsaAttention(k: Kernels, x: DsaKernels, s: cuda.Stream, c: *const Config,
     const qh: usize = nope + m.rope;
     const vd: usize = m.value;
     const heads: usize = m.heads;
-    const nch = dsaChunks();
     try dsaShared(k, x, s, c, w, positions, b, h, p0, n, .{ .first = 0, .count = n });
     try dsaLists(x, s, b, n);
     // q absorbed into the latent, its rope dims turned after it
@@ -348,11 +307,7 @@ pub fn dsaAttention(k: Kernels, x: DsaKernels, s: cuda.Stream, c: *const Config,
     try k.mla.absorbQ(s, b.q, qh, w.wk, b.qa, row, n, heads, nope, kl);
     try k.mla.rope(s, .{ .x = b.q + nope * 2, .x_row = heads * qh, .x_head = qh, .out = b.qa + kl * 2, .o_row = heads * row, .o_head = row }, n, heads, b.pos, b.inv, 1);
     // the sparse attention over each row's list with the sinks, the expand, VHA, the gate, o_proj's halves added
-    const scale: f32 = @floatCast(1 / @sqrt(@as(f64, @floatFromInt(qh))));
-    try k.mla.chunksOn(s, b.qa, b.cache, b.pos, .{ .tokens = b.tok, .counts = b.cnt, .w = window.topk + window.window, .sparse = true }, b.parts, n, heads, nch, scale);
-    try k.mla.mergeSink(s, b.parts, w.sinks, b.ol, n, heads, nch);
-    try k.mla.expandV(s, b.ol, w.wv, b.o, n, heads, vd, kl);
-    if (b.mem) |mb| try memoryBranch(k, s, c, mb, b.inv, b.q, b.qa, b.parts, b.ol, b.o, w.wv, w.sinks, n, heads);
+    try memory_attention.attend(k, s, c, b, b.q, b.qa, b.parts, b.ol, b.o, w.wv, w.sinks, n, heads);
     try k.hca.vha(s, b.o, w.u, w.v, b.ov, n, vd);
     try k.mm(s, b.qrn, ql, n, w.gate, b.g, .bf16);
     try k.hca.outGate(s, b.ov, b.g, b.y, n * heads * vd);
@@ -372,15 +327,10 @@ pub fn dsaRankFront(k: Kernels, x: SplitKernels, s: cuda.Stream, c: *const Confi
     const qh: usize = nope + m.rope;
     const vd: usize = m.value;
     const rh: usize = m.heads / 2;
-    const nch = dsaChunks();
     try k.mm(s, b.qrn, m.q_lora, n, w.q_b_ranks[i], r.q, .bf16);
     try k.mla.absorbQ(s, r.q, qh, w.wk + i * rh * nope * kl * 2, r.qa, row, n, rh, nope, kl);
     try k.mla.rope(s, .{ .x = r.q + nope * 2, .x_row = rh * qh, .x_head = qh, .out = r.qa + kl * 2, .o_row = rh * row, .o_head = row }, n, rh, b.pos, b.inv, 1);
-    const scale: f32 = @floatCast(1 / @sqrt(@as(f64, @floatFromInt(qh))));
-    try k.mla.chunksOn(s, r.qa, b.cache, b.pos, .{ .tokens = b.tok, .counts = b.cnt, .w = window.topk + window.window, .sparse = true }, r.parts, n, rh, nch, scale);
-    try k.mla.mergeSink(s, r.parts, w.sinks + i * rh * 4, r.ol, n, rh, nch);
-    try k.mla.expandV(s, r.ol, w.wv + i * rh * vd * kl * 2, r.o, n, rh, vd, kl);
-    if (b.mem) |mb| try memoryBranch(k, s, c, mb, b.inv, r.q, r.qa, r.parts, r.ol, r.o, w.wv + i * rh * vd * kl * 2, w.sinks + i * rh * 4, n, rh);
+    try memory_attention.attend(k, s, c, b, r.q, r.qa, r.parts, r.ol, r.o, w.wv + i * rh * vd * kl * 2, w.sinks + i * rh * 4, n, rh);
     try hca_cuda.vhaZPartWith(x.z, s, r.o, w.u + i * rh * hca.vha_rank * 2, sp.zparts + i * n * vd * hca.vha_rank * 4, n, vd, rh);
 }
 
@@ -399,9 +349,6 @@ pub fn dsaRankBack(k: Kernels, x: SplitKernels, s: cuda.Stream, c: *const Config
     try k.hca.outGate(s, r.ov, r.g, r.y, n * rh * vd);
     try k.mm(s, r.y, rh * vd, n, w.wo[i], sp.halves + i * n * @as(usize, c.hidden) * 4, .f32);
 }
-
-/// Keys a chunk of the sparse tiles (common/mla.cuh).
-const chunk = 512;
 
 /// A dense feed-forward call's work rows for n rows: gate, up, SiTU, the fp32 halves of down.
 pub const DenseBufs = struct { g: u64, u: u64, a: u64, halves: u64 };

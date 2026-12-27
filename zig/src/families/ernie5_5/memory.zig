@@ -1,12 +1,12 @@
-//! mERNIE's memory: a kept prompt prefix's DSA latent rows in a file, loaded beside every stream's own rows.
-//! TF_ERNIE55_MEMORY_DUMP=<folder>: each kept state of at most `max_rows` positions writes its rows there (`dump`).
-//! TF_ERNIE55_MEMORY=<file>: one such file, checked against the folder and put on the device at startup (`load`); then
-//! the chosen DSA layers run a branch over its rows beside each row's own attention (forward.MemBranch).
+//! TF_ERNIE55_MEMORY_MERGE: add (default) adds a separate read, share uses one softmax with the stream and sink.
+
+// TF_ERNIE55_MEMORY_DUMP writes kept DSA rows to a folder. TF_ERNIE55_MEMORY loads one file at startup.
 const std = @import("std");
 const cuda = @import("cuda");
 const profile = @import("profile");
 const model = @import("model.zig");
 const snap = @import("snap.zig");
+const attention = @import("memory_attention.zig");
 
 pub const load_env = "TF_ERNIE55_MEMORY";
 pub const dump_env = "TF_ERNIE55_MEMORY_DUMP";
@@ -64,7 +64,8 @@ pub const Memory = struct {
     cnt: u64, // i32 [model rows]: count
     pos: u64, // i32 [positions]: p + offset; 0 at offset 0 (the attention's q as it is)
     qm: u64, // bf16 [model rows][heads][row]; 0 at offset 0
-    om: u64, // bf16 [model rows][heads][value]
+    om: u64, // add: bf16 [model rows][heads][value]
+    shared: ?cuda.mla.Partials = null,
 };
 
 /// Where kept states write their rows, and what each memory file records.
@@ -236,8 +237,12 @@ pub fn digestWith(bytes: []const u8, set: Settings) [32]u8 {
     return out;
 }
 
-/// `bytes`, a memory file, checked against `m` and its folder, then its rows on the device as `m.mem` with the
-/// branch's work buffers for `m`'s rows and positions.
+/// Number of fp32 maxima or masses for two independently chunked lists on this rank.
+pub fn partialCount(rows: usize, heads: usize, list: usize, count: usize) usize {
+    return rows * heads * (attention.chunks(list) + attention.chunks(count));
+}
+
+/// Validate the memory against this model and allocate its rows and scratch on the device.
 pub fn load(a: std.mem.Allocator, m: *model.Model, bytes: []const u8, id: Ident, set: Settings) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -254,7 +259,7 @@ pub fn load(a: std.mem.Allocator, m: *model.Model, bytes: []const u8, id: Ident,
     const positions: usize = m.store.positions;
     if (@as(u64, positions) + offset > std.math.maxInt(i32)) return error.MemoryOffset;
     const c = &m.w.config;
-    const heads: usize = c.mla.heads;
+    const heads: usize = if (set.merge == .share and m.split) c.mla.heads / 2 else c.mla.heads;
     var mem: Memory = .{ .ptr = try m.remember(f.rows), .count = f.count, .layers = @intCast(f.layers.len), .digest = undefined, .alpha = set.alpha, .on = on, .offset = offset, .tok = 0, .cnt = 0, .pos = 0, .qm = 0, .om = 0 };
     std.crypto.hash.sha2.Sha256.hash(bytes, &mem.digest, .{});
     const tok = try x.alloc(i32, f.count);
@@ -269,7 +274,17 @@ pub fn load(a: std.mem.Allocator, m: *model.Model, bytes: []const u8, id: Ident,
         mem.pos = try m.put(std.mem.sliceAsBytes(pv));
         mem.qm = try m.buf(m.rows * heads * (rowBytes(m) / 2) * 2);
     }
-    mem.om = try m.buf(m.rows * heads * @as(usize, c.mla.value) * 2);
+    switch (set.merge) {
+        .add => mem.om = try m.buf(m.rows * heads * @as(usize, c.mla.value) * 2),
+        .share => {
+            const entries = partialCount(m.rows, heads, attention.list, f.count);
+            mem.shared = .{
+                .po = try m.buf(entries * c.mla.kv_lora * @sizeOf(f32)),
+                .pm = try m.buf(entries * @sizeOf(f32)),
+                .pl = try m.buf(entries * @sizeOf(f32)),
+            };
+        },
+    }
     m.mem = mem;
 }
 
@@ -343,6 +358,15 @@ test "memory merge defaults to add and accepts only add or share with a memory" 
     for ([_][]const u8{ "add", "share" }) |raw| {
         try t.expectError(error.InvalidEnvironment, parseSettings(false, .{ .merge = raw }));
     }
+}
+
+test "shared partials round each list independently and use local heads" {
+    const t = std.testing;
+    for ([_]usize{ 1, 512, 513, 1024, 1025, 1536, 1537, 2048 }, [_]usize{ 1, 1, 2, 2, 3, 3, 4, 4 }) |count, extra| {
+        try t.expectEqual(3 * 64 * (5 + extra), partialCount(3, 64, 2176, count));
+        try t.expectEqual(3 * 32 * (5 + extra), partialCount(3, 32, 2176, count));
+    }
+    try t.expectEqual(@as(usize, 2), partialCount(1, 1, 1, 1));
 }
 
 test "memory rank digest includes the merge mode" {

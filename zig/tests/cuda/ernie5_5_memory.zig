@@ -206,4 +206,13 @@ pub fn run(gpu: check.Gpu) !void {
         try check.expect(false, "ernie5_5-memory: a {d}-position state wrote a memory", .{over});
     } else |e| try check.expect(e == error.FileNotFound, "ernie5_5-memory: reading the {d}-position memory: {s}", .{ over, @errorName(e) });
     check.pass("ernie5_5-memory: a {d}-position state (past {d}) writes no memory", .{ over, ernie.memory.max_rows });
+    try @import("ernie5_5_memory_share.zig").run(a, &m);
+    try ernie.memory.load(a, &m0, bytes, id, .{ .merge = .share, .alpha = 0 });
+    try check.expect(same(try logitsAfter(a, &m0, prompt, &.{}), plain), "share at alpha 0 changed a logit", .{});
+    try ernie.memory.load(a, &ml, bytes, id, .{ .merge = .share, .alpha = 0.5 });
+    try ernie.memory.load(a, &mv, bytes, id, .{ .merge = .share, .alpha = 0.5 });
+    const shared = try logitsAfter(a, &ml, prompt, &.{});
+    try check.expect(!same(shared, plain), "share changed no logit", .{});
+    try check.expect(same(shared, try logitsAfter(a, &mv, prompt, &.{ 1, 127, 50 })), "share differs on two ranks", .{});
+    check.pass("ernie5_5-memory: share preserves zero-alpha bits and agrees on two virtual ranks", .{});
 }

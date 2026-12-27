@@ -52,11 +52,20 @@ pub const Hca = struct {
     inv_fn: cuda.Function,
     gate_fn: cuda.Function,
     mem_add_fn: cuda.Function, // mERNIE's branch (memory.zig)
+    mem_scale_fn: cuda.Function,
 
     pub fn load(d: *const cuda.Driver) !Hca {
         var mod = try cuda.Module.load(d, cuda.kernels.ernie5_5_hca);
         errdefer mod.unload();
-        return .{ .mod = mod, .compress_fn = try mod.function("tf_ernie55_hca_compress"), .vha_fn = try mod.function("tf_ernie55_vha"), .inv_fn = try mod.function("tf_ernie55_inv_rope"), .gate_fn = try mod.function("tf_ernie55_out_gate"), .mem_add_fn = try mod.function("tf_ernie55_memory_add") };
+        return .{
+            .mod = mod,
+            .compress_fn = try mod.function("tf_ernie55_hca_compress"),
+            .vha_fn = try mod.function("tf_ernie55_vha"),
+            .inv_fn = try mod.function("tf_ernie55_inv_rope"),
+            .gate_fn = try mod.function("tf_ernie55_out_gate"),
+            .mem_add_fn = try mod.function("tf_ernie55_memory_add"),
+            .mem_scale_fn = try mod.function("tf_ernie55_memory_scale"),
+        };
     }
 
     pub fn unload(x: *Hca) void {
@@ -78,7 +87,16 @@ pub const Hca = struct {
         try invRopeWith(x.inv_fn, s, in, freq, pos, out, rows);
     }
 
-    /// n bf16 values of z and its gate logits g (n % 8 == 0): bf16(z bf16(sigmoid(g))) into out, HCA's and DSA's.
+    /// Scale the fp32 numerator and mass for each memory chunk, row and head, leaving maxima untouched.
+    pub fn memoryScale(x: *const Hca, s: cuda.Stream, p: cuda.mla.Partials, alpha: f32, entries: usize) !void {
+        if (entries == 0 or alpha == 1) return;
+        var a: cuda.Args = .{};
+        a.add(p.po);
+        a.add(p.pl);
+        a.add(alpha);
+        try cuda.launch.launch(x.mem_scale_fn, .{ .grid = .{ .x = @intCast(entries) }, .block = .{ .x = threads } }, s, &a);
+    }
+
     /// mERNIE's branch: o (bf16 [n]) = bf16(o + alpha * om) in place, one rounding.
     pub fn memoryAdd(x: *const Hca, s: cuda.Stream, o: u64, om: u64, alpha: f32, n: usize) !void {
         if (n == 0) return;
@@ -90,6 +108,7 @@ pub const Hca = struct {
         try cuda.launch.launch(x.mem_add_fn, .{ .grid = .{ .x = @intCast((n + threads - 1) / threads) }, .block = .{ .x = threads } }, s, &a);
     }
 
+    /// n bf16 values of z and its gate logits g (n % 8 == 0): bf16(z bf16(sigmoid(g))) into out, HCA's and DSA's.
     pub fn outGate(x: *const Hca, s: cuda.Stream, z: u64, g: u64, out: u64, n: usize) !void {
         try outGateWith(x.gate_fn, s, z, g, out, n);
     }

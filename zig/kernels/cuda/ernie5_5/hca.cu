@@ -391,6 +391,16 @@ extern "C" __global__ void __launch_bounds__(256)
         o[i] = __float2bfloat16_rn(__fmaf_rn(alpha, __bfloat162float(om[i]), __bfloat162float(o[i])));
 }
 
+// One block per memory partial. Multiplying numerator and mass gives every memory key a log(alpha) bias.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_ernie55_memory_scale(float* __restrict__ po, float* __restrict__ pl, float alpha) {
+    constexpr int latent = 512;
+    const long long base = (long long)blockIdx.x * latent;
+    for (int j = threadIdx.x; j < latent; j += blockDim.x)
+        po[base + j] = __fmul_rn(po[base + j], alpha);
+    if (threadIdx.x == 0) pl[blockIdx.x] = __fmul_rn(pl[blockIdx.x], alpha);
+}
+
 // The contract's planted control: the sigmoid left in fp32 for the product, as core's tf_gate_rows has it.
 extern "C" __global__ void __launch_bounds__(256)
     tf_ctl_ernie55_out_gate_unrounded(const __nv_bfloat16* __restrict__ z, const __nv_bfloat16* __restrict__ g,
