@@ -98,6 +98,7 @@ pub fn share(f: *const fw.Forward, r: fw.Rank, l: dsa_block.Layer, di: usize, pr
     const b = r.b;
     const ix = l.index;
     const g = ix.geom;
+    if (b.dsa.axes != null) return; // image rows' queries are roped a stream at a time
     if (!f.index_share or set.dscore == null or b.prefill or !ix.own or r.segs.len < 2) return;
     const page_pools = pagePools(g);
     if (page_pools == 0 or page_pools % 64 != 0) return;
