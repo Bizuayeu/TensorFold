@@ -151,6 +151,8 @@ pub const Engine = struct {
         try @import("cuda_kv4.zig").admit(&c, o.settings);
         try @import("cuda_kv_ranks.zig").admit(&c, o.settings);
         const is_tfq6 = !is_tfq3 and @import("cuda_tfq6.zig").has(gpa, io, checkpoint, &c);
+        c.oproj = try @import("cuda_oproj.zig").wanted(io, checkpoint, &c, is_tfq6);
+        if (c.oproj) std.log.info("glm: every layer's o_proj from its TFQ v6 shard, 6 bits", .{});
         if (is_tfq3 or is_tfq6) c.enableTfqAlign();
         var stream = try cuda.Stream.init(d, false);
         errdefer stream.deinit();
@@ -187,6 +189,7 @@ pub const Engine = struct {
         const block32 = if (is_tfq3 or exl3.isExl3(gpa, text) or @import("cuda_admit.zig").plain(gpa, text)) null else try @import("cuda_experts.zig").wantsBlock32(gpa, text);
         var m = try fw.Modules.load(d, ctx, block32, c.rope != 0, is_tfq3, if (is_tfq6) .{ .width = share.moeMost(&c), .dims = c.hidden } else null);
         errdefer m.deinit();
+        if (c.oproj) try @import("cuda_oproj.zig").reserve(&m.tfq6.?, share.mla.len() * c.v_dim, c.hidden);
         m.loop_apart = c.loop.body > 0 and (c.kv4 or c.kv_ranks or o.settings.loop_apart);
         if (o.settings.kv4 or o.settings.kv4_round or m.loop_apart) m.kv4 = try @import("cuda_kv4.zig").Kernels.load(d);
         if (c.kvt or o.settings.kvt_rate != 0) m.kv4.?.turbo = try @import("cuda_kvt.zig").Kernels.load(d, if (c.kvt) @import("cuda_kvt.zig").stored_rate else o.settings.kvt_rate);

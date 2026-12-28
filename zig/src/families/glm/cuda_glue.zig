@@ -55,6 +55,7 @@ pub const Set = struct {
     /// TFQ5 (1.5..5.0 bpw Gaussian Trellis) dense matmul kernels when loaded for a TFQ5 checkpoint.
     tfq5: ?*const cuda.tfq5.Kernels = null,
     tfq5_prefill: cuda.tfq5.PrefillKind = .fp16,
+    tfq6: ?*const cuda.tfq6.Kernels = null, // cuda_oproj.zig's
     /// TF_GLM_KV4's row kernels, loaded for its rows or (kv4_round) to round bf16 ones to their values.
     kv4: ?*const @import("cuda_kv4.zig").Kernels = null,
     kv4_round: bool = false,

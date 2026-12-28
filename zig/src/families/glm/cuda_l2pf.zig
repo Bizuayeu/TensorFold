@@ -80,7 +80,7 @@ const Sources = struct {
             .fp8g, .mxfp8 => |q| s.lane(q),
             .exl3 => |x| s.add(x.trellis),
             .exl3_pair => |p| for (p) |x| s.add(x.trellis),
-            .tfq3, .tfq3_pair, .tfq5, .tfq5_pair => {},
+            .tfq3, .tfq3_pair, .tfq5, .tfq5_pair, .tfq6 => {},
         }
     }
 };

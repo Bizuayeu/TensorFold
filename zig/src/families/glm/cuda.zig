@@ -38,6 +38,7 @@ pub const kv4 = @import("cuda_kv4.zig");
 pub const embed_file = @import("cuda_embed_file.zig");
 pub const kv_ranks = @import("cuda_kv_ranks.zig");
 pub const kvt = @import("cuda_kvt.zig");
+pub const oproj = @import("cuda_oproj.zig");
 pub const kvt_ranks = @import("cuda_kvt_ranks.zig");
 pub const quant = @import("cuda_quant.zig");
 pub const q4 = @import("cuda_q4.zig");

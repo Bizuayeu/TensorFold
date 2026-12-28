@@ -37,6 +37,7 @@ pub const Config = struct {
     exl3_mul1: bool = false, // all-mul1 projections, kept separate from the routed-only mcg checkpoints
     exl3: bool = false, // EXL3 routed experts; mul1 additionally stores non-expert projections packed
     kv4: bool = false, // TF_GLM_KV4: a latent cache row is cuda_kv4.zig's 360 bytes, not bf16 values
+    oproj: bool = false, // o_proj from cuda_oproj.zig's shards beside the checkpoint
     kvt: bool = false, // TF_GLM_KV4=tfq4.5: a backbone layer's are cuda_kvt_ranks.zig's, of the same bytes
     kv_ranks: bool = false, // TF_GLM_KV_RANKS: a rank's cache holds cuda_kv_ranks.zig's part of a sequence's latent rows
     tfq_align: bool = false, // 128-aligned TP splits on dense/moe/shared/vocab for TFQ3/TFQ4/TFQ5 checkpoints
