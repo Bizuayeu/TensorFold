@@ -1,3 +1,5 @@
+> **This branch is a modified copy of TensorFold 1.5.0**, with a memory for ERNIE 5.5 added. It is not the upstream project. Read [MERNIE.md](MERNIE.md) first.
+
 <p align="center">
   <a href="https://ko-fi.com/ashxhart">Help Support TensorFold</a> ·
   <a href="https://x.com/tensorfold_dev">@tensorfold_dev on X</a>
