@@ -1,0 +1,276 @@
+//! FITQ 2.0 on the EXL3 kernels under the contract on CUDA: dense layers of 4, 6 and 8 bits, and their groups.
+const std = @import("std");
+const cuda = @import("cuda");
+const core = @import("core");
+const check_ = @import("check.zig");
+const rig_ = @import("contract_rig.zig");
+const ref = @import("contract_fitq2_ref.zig");
+const experts = @import("contract_fitq2_experts.zig");
+
+const contract = core.contract;
+const c = contract.spec;
+const g = contract.gates;
+const exl3 = cuda.exl3;
+
+fn sh(rows: usize, n: usize, k: usize) c.Shape {
+    return .{ .rows = rows, .n = n, .k = k };
+}
+/// 4 warps with and without a K split, 8 warps, more rows than one pass takes; 2 rows pin the 2-warp kernels.
+const served = [_]c.Shape{ sh(3, 256, 512), sh(1, 1024, 2048), sh(2, 256, 512), sh(16, 1024, 512), sh(17, 256, 1024), sh(1, 8192, 1024), sh(40, 512, 256) };
+const group_served = [_]c.Shape{ sh(3, 256, 512), sh(1, 1024, 2048), sh(16, 8192, 1024) };
+
+fn depth(s: c.Shape) usize {
+    return s.k + 64;
+}
+fn noSums(_: c.Shape) usize {
+    return 0;
+}
+
+const Fault = enum { none, unpaired, unsigned, swapped };
+
+pub const Dense = struct {
+    rig: rig_.Rig,
+    lin: *exl3.Linear,
+    halves: u32,
+    group: bool = false,
+    fault: Fault = .none,
+    shape: c.Shape = undefined,
+    mats: [2]ref.Matrix = @splat(.{}),
+    svh: []f32 = &.{}, // [members][n]
+    ws: [2]exl3.Weight = undefined,
+    x: u64 = 0,
+    out: u64 = 0,
+    base: u64 = 0,
+    xh: u64 = 0,
+    z: u64 = 0,
+    counters: u64 = 0,
+    msg: [120]u8 = undefined,
+
+    const vt = g.hooks(Dense);
+
+    fn members(self: *const Dense) usize {
+        return if (self.group) 2 else 1;
+    }
+
+    pub fn kernel(self: *Dense) g.Kernel {
+        const name = switch (self.fault) {
+            .unpaired => "control: FITQ 2.0 dense tiles left in their stored word order",
+            .unsigned => "control: FITQ 2.0 dense outputs without their signs",
+            .swapped => "control: FITQ 2.0 group with a member's scales swapped",
+            .none => if (self.group) "cuda FITQ 2.0 projection groups tf_exl3_group_72_2_4 / _8" else switch (self.halves - ref.fitq) {
+                8 => "cuda FITQ 2.0 dense tf_exl3_linear_72_2 (4 bits)",
+                12 => "cuda FITQ 2.0 dense tf_exl3_linear_76_2 (6 bits)",
+                else => "cuda FITQ 2.0 plain8 tf_exl3_linear_80_2",
+            },
+        };
+        const rows = [3]c.Tile{ .{ .size = 16 }, .{}, .{} };
+        const spec: c.Spec = if (self.group) .{
+            .name = name,
+            .accum = .none,
+            .depth = noSums,
+            .out = .f32,
+            .replaces = "each member's tf_exl3_linear_72_2",
+            .nan = .{ .stated = "the members' own bytes: a NaN and both infinities in x reach the outputs as theirs do" },
+            .served = &group_served,
+        } else .{
+            .name = name,
+            .accum = .f32,
+            .depth = depth,
+            .ops = 4,
+            .out = .f32,
+            .tiles = rows,
+            .served = &served,
+            .sums = .{ .f16 = 4, .bf16 = 0, .exact = false, .why = "K sums of rotated fp16 rows: gate 4 proves fp16's overflow alone" },
+        };
+        return .{ .spec = spec, .ctx = self, .vt = if (self.group) &group_vt else &vt, .control = if (self.fault == .none) null else .shapes };
+    }
+
+    const group_vt = blk: {
+        var v = g.hooks(Dense);
+        v.check = struct {
+            fn f(ctx: *anyopaque, _: g.Gate) anyerror!?[]const u8 {
+                return @as(*Dense, @ptrCast(@alignCast(ctx))).same();
+            }
+        }.f;
+        break :blk v;
+    };
+
+    fn drop(self: *Dense) void {
+        const a = self.rig.gpu.gpa;
+        for (&self.mats) |*m| m.deinit(a);
+        a.free(self.svh);
+        self.svh = &.{};
+    }
+
+    pub fn deinit(self: *Dense) void {
+        self.drop();
+        self.rig.deinit();
+    }
+
+    /// x bf16 in [-1, 1); stress: one input a block, rotated to 4,096, so every K sum passes fp16's range.
+    pub fn prepare(self: *Dense, s: c.Shape, fill: g.Fill, seed: u64) !bool {
+        if (s.rows == 0 or s.k % 128 != 0 or s.n % 128 != 0) return false;
+        const a = self.rig.gpu.gpa;
+        self.drop();
+        self.rig.reset();
+        self.shape = s;
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const st = exl3.strides(s.k, s.n, self.halves, false);
+        const plain = self.halves == ref.fitq + 16;
+        self.svh = try a.alloc(f32, self.members() * s.n);
+        ref.scales(rng, self.svh);
+        if (plain) for (self.svh) |*v| {
+            v.* = @abs(v.*);
+        };
+        const sent = try a.dupe(f32, self.svh);
+        defer a.free(sent);
+        if (self.fault == .unsigned) for (sent) |*v| {
+            v.* = @abs(v.*);
+        };
+        const suh = try a.alloc(u16, s.k);
+        defer a.free(suh);
+        ref.signs(rng, suh);
+        if (fill == .stress) @memset(suh, 0x3c00);
+        var zb: usize = 16;
+        var cb: usize = 16;
+        for (self.mats[0..self.members()], 0..) |*m, i| {
+            m.* = try ref.Matrix.random(a, rng, self.halves, s.k, s.n, self.fault != .unpaired);
+            const from = if (self.fault == .swapped) 0 else i;
+            self.ws[i] = .{ .trellis = try self.rig.input(std.mem.sliceAsBytes(m.words)), .suh = try self.rig.input(std.mem.sliceAsBytes(suh)), .svh = try self.rig.input(std.mem.sliceAsBytes(sent[from * s.n ..][0..s.n])), .k = @intCast(s.k), .n = @intCast(s.n), .halves = self.halves, .codebook = .mul1, .stride_k = st.k, .stride_nb = st.nb };
+            if (s.rows == 2 and !self.group) {
+                self.ws[i].sk = 1;
+                self.ws[i].wk = 2;
+            }
+            zb += exl3.Linear.zBytes(self.ws[i], 128);
+            cb += exl3.Linear.counterBytes(self.ws[i]);
+        }
+        const x = try a.alloc(u16, s.rows * s.k);
+        defer a.free(x);
+        for (x) |*v| v.* = c.toBf16(rng.float(f32) * 2 - 1);
+        if (fill == .nonfinite and s.rows > 2) {
+            x[s.k + 3] = 0x7fc0;
+            x[2 * s.k + 5] = 0x7f80;
+            x[2 * s.k + 200] = 0xff80;
+        }
+        if (fill == .stress) for (x, 0..) |*v, i| {
+            v.* = if (i % 128 == 0) c.toBf16(46336) else 0;
+        };
+        self.x = try self.rig.input(std.mem.sliceAsBytes(x));
+        self.out = try self.rig.output(self.count() * 4);
+        self.base = try self.rig.scratch(self.count() * 4);
+        self.xh = try self.rig.scratch(self.members() * s.rows * s.k * 2);
+        self.z = try self.rig.scratch(zb);
+        self.counters = try self.rig.scratch(cb);
+        return true;
+    }
+
+    fn alone(self: *Dense, y: u64) !void {
+        const s = self.shape;
+        for (self.ws[0..self.members()], 0..) |w, i| {
+            var own = w;
+            if (self.fault == .swapped) own.svh = try self.rig.input(std.mem.sliceAsBytes(self.svh[i * s.n ..][0..s.n]));
+            try self.lin.matmul(self.rig.s, own, self.x, .bf16, s.rows, y + i * s.rows * s.n * 4, .f32, self.xh, self.z, self.counters);
+        }
+    }
+
+    pub fn run(self: *Dense) !void {
+        const s = self.shape;
+        if (self.group) {
+            if (!exl3.groupable(&self.ws, s.rows)) return error.NotGroupable;
+            try self.lin.matmulGroup(self.rig.s, &self.ws, self.x, .bf16, s.rows, &.{ self.out, self.out + s.rows * s.n * 4 }, .f32, self.xh, self.z, self.counters);
+        } else try self.alone(self.out);
+        try self.rig.s.synchronize();
+    }
+
+    pub fn replaced(self: *Dense) ![]const u8 {
+        try self.alone(self.base);
+        return self.rig.bytes(self.base, self.count() * 4);
+    }
+
+    fn same(self: *Dense) !?[]const u8 {
+        const got = try self.rig.outputBytes();
+        if (std.mem.indexOfDiff(u8, got, try self.replaced())) |at| return try std.fmt.bufPrint(&self.msg, "byte {d} of {d} differs from the members' own", .{ at, got.len });
+        for (0..self.count()) |i| if (!std.math.isFinite(c.read(.f32, got, i))) return null;
+        return "no output is non-finite: the planted values prove nothing";
+    }
+
+    pub fn count(self: *Dense) usize {
+        return self.members() * self.shape.rows * self.shape.n;
+    }
+
+    /// The layer over the rotated rows as they ran, in float64; with `acc`, its K sums in that accumulator and order.
+    fn outputs(self: *Dense, want: []f64, mag: ?[]f64, acc: ?c.Accum, order: g.Order) !void {
+        const a = self.rig.gpu.gpa;
+        const s = self.shape;
+        _ = try self.replaced();
+        const xh = try a.dupe(u8, try self.rig.bytes(self.xh, s.rows * s.k * 2));
+        defer a.free(xh);
+        const t = try a.alloc(f64, s.k);
+        defer a.free(t);
+        const plain = self.halves == ref.fitq + 16;
+        for (0..s.rows) |r| {
+            const row = want[r * s.n ..][0..s.n];
+            for (row, 0..) |*o, j| {
+                var sum: f64 = 0;
+                var abs: f64 = 0;
+                for (t, 0..) |*v, i| {
+                    v.* = ref.f16Of(std.mem.readInt(u16, xh[(r * s.k + i) * 2 ..][0..2], .little)) * self.mats[0].w[i * s.n + j];
+                    sum += v.*;
+                    abs += @abs(v.*);
+                }
+                o.* = if (acc) |ac| contract.rows.sumIn(ac, order, t) else sum;
+                if (mag) |m| m[r * s.n + j] = abs;
+            }
+            const sizes = if (mag) |m| m[r * s.n ..][0..s.n] else null;
+            if (!plain) ref.finish(row, sizes, self.svh) else for (row, self.svh, 0..) |*o, v, j| {
+                o.* *= v;
+                if (sizes) |m| m[j] *= v;
+            }
+        }
+    }
+
+    pub fn reference(self: *Dense, want: []f64, mag: []f64) !void {
+        return self.outputs(want, mag, null, .sequential);
+    }
+
+    pub fn simulate(self: *Dense, acc: c.Accum, order: g.Order, out: []f64) !void {
+        return self.outputs(out, null, acc, order);
+    }
+};
+
+pub const Set = struct {
+    a: std.mem.Allocator,
+    lin: exl3.Linear,
+    dense: [7]Dense,
+    experts: *experts.Set,
+
+    pub fn init(gpu: check_.Gpu, s: cuda.Stream, a: std.mem.Allocator, kernels: *std.ArrayList(g.Kernel)) !*Set {
+        const self = try a.create(Set);
+        errdefer a.destroy(self);
+        self.a = a;
+        self.lin = try exl3.Linear.load(gpu.d);
+        errdefer self.lin.unload();
+        const rig: rig_.Rig = .{ .gpu = gpu, .s = s };
+        const h = ref.fitq;
+        self.dense = .{
+            .{ .rig = rig, .lin = &self.lin, .halves = h + 8 },
+            .{ .rig = rig, .lin = &self.lin, .halves = h + 12 },
+            .{ .rig = rig, .lin = &self.lin, .halves = h + 16 },
+            .{ .rig = rig, .lin = &self.lin, .halves = h + 8, .group = true },
+            .{ .rig = rig, .lin = &self.lin, .halves = h + 8, .fault = .unpaired },
+            .{ .rig = rig, .lin = &self.lin, .halves = h + 12, .fault = .unsigned },
+            .{ .rig = rig, .lin = &self.lin, .halves = h + 8, .group = true, .fault = .swapped },
+        };
+        for (&self.dense) |*k| try kernels.append(a, k.kernel());
+        self.experts = try experts.Set.init(gpu, s, a, kernels);
+        return self;
+    }
+
+    pub fn deinit(self: *Set) void {
+        self.experts.deinit();
+        for (&self.dense) |*k| k.deinit();
+        self.lin.unload();
+        self.a.destroy(self);
+    }
+};
