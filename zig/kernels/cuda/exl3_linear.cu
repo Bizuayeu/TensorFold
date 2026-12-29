@@ -74,10 +74,10 @@ __device__ __forceinline__ void finish(float (&v)[4], int lane, const half* svh,
     if constexpr (K2 > FITQ) {
         const float* scale = reinterpret_cast<const float*>(svh) + col;
         if constexpr (K2 == FITQ + 16) plain_finish(v, scale);
-        else fitq_finish(v, lane, scale);
+        else fitq_finish(v, lane, scale, fitq_unit<K2>());
         if (!bias) return;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) v[j] += __half2float(__ldg(bias + col + j));
+        for (int j = 0; j < 4; ++j) v[j] = __fadd_rn(v[j], __half2float(__ldg(bias + col + j)));
         return;
     }
     fwht128(v, lane);

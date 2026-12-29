@@ -95,9 +95,34 @@ pub fn weight(halves: u32, q: u8, s_row: f32) f32 {
     return codes.weight(s, q, s.unit32(), s_row);
 }
 
-/// The one scale a kernel takes for that row: the code's unit times `s_row`, rounded once.
-pub fn folded(halves: u32, s_row: f32) f32 {
-    return if (halves == fitq + 16) s_row else codeOf(halves).spec().unit32() * s_row;
+/// The unit a kernel applies: the width's, which must be the reader's.
+pub fn unit(halves: u32) f32 {
+    const u = exl3.fitq2_tiles.unit(halves).?;
+    std.debug.assert(halves == fitq + 16 or u == codeOf(halves).spec().unit32());
+    return u;
+}
+
+/// The kernels' FP32 rotation of 128 values: radix-2 stages from the lowest index bit up, each sum rounded.
+pub fn walsh(v: *[128]f32) void {
+    var h: usize = 1;
+    while (h < 128) : (h *= 2) for (0..128) |i| if (i & h == 0) {
+        const a, const b = .{ v[i], v[i + h] };
+        v[i] = a + b;
+        v[i + h] = a - b;
+    };
+}
+
+pub const had: f32 = 0.08838834764831845; // HAD_SCALE, 1 / sqrt(128)
+
+/// A row of bf16 inputs as tf_exl3_rot_in leaves it, bit for bit: signs, rotation, 1 / sqrt(128), one fp16 rounding.
+pub fn rotated(x: []const u16, sign: []const u16, out: []f64) void {
+    var at: usize = 0;
+    while (at < x.len) : (at += 128) {
+        var v: [128]f32 = undefined;
+        for (&v, x[at..][0..128], sign[at..][0..128]) |*o, b, s| o.* = @as(f32, @bitCast(@as(u32, b) << 16)) * @as(f32, @floatCast(f16Of(s)));
+        walsh(&v);
+        for (out[at..][0..128], v) |*o, w| o.* = @as(f16, @floatCast(w * had));
+    }
 }
 
 pub fn f16Of(bits: u16) f64 {

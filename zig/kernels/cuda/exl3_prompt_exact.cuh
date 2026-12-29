@@ -184,8 +184,8 @@ __device__ __forceinline__ void tgateup_exact(const half* __restrict__ Xg, const
             uv[j] = Eg[(size_t)(E_TPM + i) * GU_ES + 4 * lane + j];
         }
         if constexpr (K2 > FITQ) {
-            fitq_finish(gv, lane, reinterpret_cast<const float*>(svh_g) + (size_t)e * N + n);
-            fitq_finish(uv, lane, reinterpret_cast<const float*>(svh_u) + (size_t)e * N + n);
+            fitq_finish(gv, lane, reinterpret_cast<const float*>(svh_g) + (size_t)e * N + n, tf_exl3::fitq_unit<K2>());
+            fitq_finish(uv, lane, reinterpret_cast<const float*>(svh_u) + (size_t)e * N + n, tf_exl3::fitq_unit<K2>());
         } else {
             fwht128(gv, lane);
             fwht128(uv, lane);
@@ -338,7 +338,7 @@ __device__ __forceinline__ void tdown_exact(const half* __restrict__ Xd, const u
 #pragma unroll
             for (int j = 0; j < 4; ++j) v[j] = Ed[(size_t)i * DN_ES + blk * 128 + 4 * lane + j];
             if constexpr (K2 > FITQ) {
-                fitq_finish(v, lane, reinterpret_cast<const float*>(svh_d) + (size_t)e * D + n);
+                fitq_finish(v, lane, reinterpret_cast<const float*>(svh_d) + (size_t)e * D + n, tf_exl3::fitq_unit<K2>());
                 *reinterpret_cast<float4*>(y + (size_t)p * D + n) = make_float4(v[0], v[1], v[2], v[3]);
                 continue;
             }

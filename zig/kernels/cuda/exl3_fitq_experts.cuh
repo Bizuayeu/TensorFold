@@ -24,9 +24,10 @@ __device__ __forceinline__ void split_sum(const float* z, int sk, int p, int pai
 }
 
 struct FitqGateUpArgs {
-    GateUpArgs g;  // svh_g and svh_u: the fp32 scales
+    GateUpArgs g;  // svh_g and svh_u: fp32 s_row with the outputs' signs
     const int* k2_g;  // int32 [E], the width tables the grouped products took
     const int* k2_u;
+    float unit;  // the width's (fitq_unit)
 };
 
 // tf_exl3_gateup_epilogue (bf16 roundings, act_mode 0) with FITQ's output step; zeros past an expert's share.
@@ -43,8 +44,8 @@ extern "C" __global__ void tf_exl3_gateup_fitq(const FitqGateUpArgs c) {
     }
     split_sum(a.z, a.sk, p, a.p, a.n, col, g);
     split_sum(a.z + (size_t)a.sk * a.p * a.n, a.sk, p, a.p, a.n, col, u);
-    fitq_finish(g, lane, reinterpret_cast<const float*>(a.svh_g) + at);
-    fitq_finish(u, lane, reinterpret_cast<const float*>(a.svh_u) + at);
+    fitq_finish(g, lane, reinterpret_cast<const float*>(a.svh_g) + at, c.unit);
+    fitq_finish(u, lane, reinterpret_cast<const float*>(a.svh_u) + at, c.unit);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         float gg = bf16r(g[j]), uu = bf16r(u[j]);
@@ -54,8 +55,15 @@ extern "C" __global__ void tf_exl3_gateup_fitq(const FitqGateUpArgs c) {
     gateup_store(a, p, col, lane, g);
 }
 
+struct FitqDownArgs {
+    DownArgs d;  // svh_d: fp32 s_row with the outputs' signs
+    float unit;  // at byte 72: DownArgs pads its 68
+};
+static_assert(offsetof(FitqGateUpArgs, unit) == 88 && offsetof(FitqDownArgs, unit) == 72);
+
 // tf_exl3_down_combine with FITQ's output step: the slots' rows, then their weighted sum if there are weights.
-extern "C" __global__ void tf_exl3_down_fitq(const DownArgs a) {
+extern "C" __global__ void tf_exl3_down_fitq(const FitqDownArgs c) {
+    const DownArgs& a = c.d;
     __shared__ float4 part[32][32];                          // [slot][lane]: the slot's 4 outputs of the lane
     const int r = blockIdx.x, k = threadIdx.x >> 5, lane = threadIdx.x & 31, col = blockIdx.y * 128 + 4 * lane;
     const int p = r * a.slots + k, e = a.pick[p];
@@ -63,7 +71,7 @@ extern "C" __global__ void tf_exl3_down_fitq(const DownArgs a) {
     if (e >= 0 && e < a.experts) {
         float v[4];
         split_sum(a.z, a.sk, p, a.p, a.d, col, v);
-        fitq_finish(v, lane, reinterpret_cast<const float*>(a.svh_d) + (size_t)e * a.d + col);
+        fitq_finish(v, lane, reinterpret_cast<const float*>(a.svh_d) + (size_t)e * a.d + col, c.unit);
         *y = make_float4(v[0], v[1], v[2], v[3]);
         if (a.wts) part[k][lane] = make_float4(v[0], v[1], v[2], v[3]);
     } else if (a.wts) {

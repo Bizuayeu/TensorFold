@@ -239,7 +239,7 @@ pub const Prompt = struct {
             const all = try a.alloc(f32, experts * n);
             defer a.free(all);
             ref.scales(rng, all);
-            for (all) |*v| v.* /= 32; // products of half steps up to 22.5: an activation near 1
+            for (all) |*v| v.* /= 4; // products of half steps up to 22.5, times a unit near 1/8: an activation near 1
             var ptrs: [experts]u64 = undefined;
             var table: [experts]i32 = undefined;
             for (&ptrs, &table, 0..) |*p, *t, e| {

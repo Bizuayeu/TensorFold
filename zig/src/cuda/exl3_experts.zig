@@ -29,7 +29,7 @@ pub const Layer = struct {
     down_k2: u64,
     suh_g: u64, // fp16 [E, D]
     suh_u: u64,
-    svh_g: u64, // fp16 [E, I]; every svh is fp32 for FITQ's widths (exl3.fitq)
+    svh_g: u64, // fp16 [E, I]; FITQ's widths (exl3.fitq) take fp32 s_row, each with its output's sign
     svh_u: u64,
     suh_d: u64, // fp16 [E, I]
     svh_d: u64, // fp16 [E, D]
@@ -152,10 +152,14 @@ fn fitqIndex(k2: u32) !usize {
 
 /// A FITQ layer's grouped kernels for gate/up and for down; null for EXL3, an error where its widths disagree.
 fn fitqKernels(l: Layer) !?[2]usize {
-    if (@max(l.uniform_k2, l.uniform_k2_gu, l.uniform_k2_d) <= exl3.fitq) return null;
+    if (@max(l.uniform_k2, l.uniform_k2_gu, l.uniform_k2_d) < exl3.fitq) return null;
     const w = prompt.widths(l);
     if (l.codebook != .mul1 or l.act_mode != 0 or l.mixed_gu != 0 or l.mixed_d != 0) return error.UnsupportedExl3Width;
     return .{ try fitqIndex(w.gu), try fitqIndex(w.d) };
+}
+
+fn fitqUnit(i: usize) f32 {
+    return exl3.fitq2_tiles.unit(exl3.fitq + fitq_halves[i]).?;
 }
 
 /// The loaded kernels.
@@ -359,7 +363,10 @@ pub const Experts = struct {
         ep.add(l.limit);
         ep.add(l.act_mode);
         if (l.act_mode == 3) for (l.caps) |c| ep.add(c); // tf_exl3_gateup_capped's CappedArgs
-        if (fitq != null) for ([_]u64{ l.gate_k2, l.up_k2 }) |t| ep.add(t); // FitqGateUpArgs
+        if (fitq) |f| { // FitqGateUpArgs
+            for ([_]u64{ l.gate_k2, l.up_k2 }) |t| ep.add(t);
+            ep.add(fitqUnit(f[0]));
+        }
         if (fold) |f| {
             var first: usize = 0;
             while (first < nx) : (first += fold_items) {
@@ -418,6 +425,10 @@ pub const Experts = struct {
         cb.add(i32d(d_sk));
         cb.add(i32d(l.experts));
         cb.add(i32d(slots));
+        if (fitq) |f| { // FitqDownArgs: DownArgs' padding, then the unit
+            cb.add(@as(i32, 0));
+            cb.add(fitqUnit(f[1]));
+        }
         try launch_.launch(if (fitq != null) e.fitq_down else e.down_combine, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = @intCast(32 * slots), .y = 1, .z = 1 } }, s, &cb);
     }
 };
@@ -456,6 +467,9 @@ test "a FITQ layer's widths: one for all or one a side, and every other pairing 
         .{ .all = h + 4, .gu = 8, .d = 8, .refused = true },
         .{ .all = h + 4, .gu = h + 5, .refused = true },
         .{ .all = h + 12, .refused = true },
+        .{ .all = h, .refused = true }, // the marker with no width
+        .{ .gu = h, .d = h, .refused = true },
+        .{ .all = h + 1, .refused = true },
     }) |t| {
         l.uniform_k2, l.uniform_k2_gu, l.uniform_k2_d = .{ t.all, t.gu, t.d };
         if (t.refused) {

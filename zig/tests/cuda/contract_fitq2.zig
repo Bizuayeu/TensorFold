@@ -24,18 +24,19 @@ fn noSums(_: c.Shape) usize {
     return 0;
 }
 
-const Fault = enum { none, unpaired, unsigned, swapped, unbiased };
+const Fault = enum { none, unpaired, unsigned, swapped, unbiased, folded };
 
 pub const Dense = struct {
     rig: rig_.Rig,
     lin: *exl3.Linear,
     halves: u32,
     group: bool = false,
+    readback: bool = false, // rows that rotate to a single 1: each output is made of the reader's weights alone
     fault: Fault = .none,
     shape: c.Shape = undefined,
     mats: [2]ref.Matrix = @splat(.{}),
     rows: []f32 = &.{}, // [members][n], the reader's s_row
-    svh: []f32 = &.{}, // [members][n], what the kernel takes: folded with the unit, with the output's sign
+    svh: []f32 = &.{}, // [members][n], what the kernel takes: s_row with the output's sign
     bias: []u16 = &.{}, // fp16 [members][n]
     suh: []u16 = &.{},
     xs: []u16 = &.{},
@@ -60,7 +61,12 @@ pub const Dense = struct {
             .unsigned => "control: FITQ 2.0 dense outputs without their signs",
             .swapped => "control: FITQ 2.0 group with a member's scales swapped",
             .unbiased => "control: FITQ 2.0 dense outputs without their bias",
-            .none => if (self.group) "cuda FITQ 2.0 projection groups tf_exl3_group_72_2_4 / _8" else switch (self.halves - ref.fitq) {
+            .folded => "control: FITQ 2.0 weights read back under one folded scale",
+            .none => if (self.readback) switch (self.halves - ref.fitq) {
+                8 => "cuda FITQ 2.0 weights read back from raw inputs, 4 bits",
+                12 => "cuda FITQ 2.0 weights read back from raw inputs, 6 bits",
+                else => "cuda FITQ 2.0 weights read back from raw inputs, plain8",
+            } else if (self.group) "cuda FITQ 2.0 projection groups tf_exl3_group_72_2_4 / _8" else switch (self.halves - ref.fitq) {
                 8 => "cuda FITQ 2.0 dense tf_exl3_linear_72_2 (4 bits)",
                 12 => "cuda FITQ 2.0 dense tf_exl3_linear_76_2 (6 bits)",
                 else => "cuda FITQ 2.0 plain8 tf_exl3_linear_80_2",
@@ -75,6 +81,13 @@ pub const Dense = struct {
             .replaces = "each member's tf_exl3_linear_72_2",
             .nan = .{ .stated = "the members' own bytes: a NaN and both infinities in x reach the outputs as theirs do" },
             .served = &group_served,
+        } else if (self.readback) .{
+            .name = name,
+            .accum = .none,
+            .depth = noSums,
+            .out = .f32,
+            .nan = .{ .stated = "a row with a NaN is all NaN; every other row keeps the reader's bits" },
+            .served = &served,
         } else .{
             .name = name,
             .accum = .f32,
@@ -85,8 +98,18 @@ pub const Dense = struct {
             .served = &served,
             .sums = .{ .f16 = 4, .bf16 = 0, .exact = false, .why = "K sums of rotated fp16 rows: gate 4 proves fp16's overflow alone" },
         };
-        return .{ .spec = spec, .ctx = self, .vt = if (self.group) &group_vt else &vt, .control = if (self.fault == .none) null else .shapes };
+        return .{ .spec = spec, .ctx = self, .vt = if (self.group) &group_vt else if (self.readback) &read_vt else &vt, .control = if (self.fault == .none) null else .shapes };
     }
+
+    const read_vt = blk: {
+        var v = g.hooks(Dense);
+        v.check = struct {
+            fn f(ctx: *anyopaque, _: g.Gate) anyerror!?[]const u8 {
+                return @as(*Dense, @ptrCast(@alignCast(ctx))).reads();
+            }
+        }.f;
+        break :blk v;
+    };
 
     const group_vt = blk: {
         var v = g.hooks(Dense);
@@ -134,8 +157,7 @@ pub const Dense = struct {
         ref.scales(rng, self.svh);
         for (self.rows, self.svh) |*r, *v| {
             r.* = @abs(v.*);
-            const one = ref.folded(self.halves, r.*);
-            v.* = if (plain) one else std.math.copysign(one, v.*);
+            if (plain) v.* = r.*;
         }
         self.bias = try a.alloc(u16, self.rows.len);
         for (self.bias) |*v| v.* = if (s.rows == 1) 0 else ref.bitsOf(rng.float(f32) * 8 - 4); // one row: no bias at all
@@ -172,6 +194,12 @@ pub const Dense = struct {
         }
         if (fill == .stress) for (x, 0..) |*v, i| {
             v.* = if (i % 128 == 0) c.toBf16(46336) else 0;
+        };
+        if (self.readback) for (0..s.rows) |r| { // a Walsh row of 0x3db5, 1/sqrt(128) in bf16, with the input signs taken off
+            const row = x[r * s.k ..][0..s.k];
+            const p = rng.uintLessThan(usize, s.k);
+            for (row, suh, 0..) |*v, sign, i| v.* = if (i / 128 != p / 128) 0 else 0x3db5 | (sign & 0x8000) ^ @as(u16, @intCast(@popCount(p & i & 127) & 1)) << 15;
+            if (fill == .nonfinite and r == 1) row[3] = 0x7fc0;
         };
         self.x = try self.rig.input(std.mem.sliceAsBytes(x));
         self.out = try self.rig.output(self.count() * 4);
@@ -216,39 +244,51 @@ pub const Dense = struct {
         return self.members() * self.shape.rows * self.shape.n;
     }
 
-    /// The rotated rows as they ran, each checked against x's own rotation in float64 to one fp16 rounding.
-    fn rotated(self: *Dense, r: usize, xh: []const u8, out: []f64) !void {
-        const k = self.shape.k;
+    /// Every output against the reader's FP32 weights of the one input its row probes, bit for bit.
+    fn reads(self: *Dense) !?[]const u8 {
         const a = self.rig.gpu.gpa;
-        const exact = try a.alloc(f64, 2 * k);
-        defer a.free(exact);
-        const row, const mag = .{ exact[0..k], exact[k..] };
-        for (row, mag, self.xs[r * k ..][0..k], self.suh) |*v, *m, x, sign| {
-            v.* = c.fromBf16(x) * ref.f16Of(sign);
-            m.* = @abs(v.*);
+        const s = self.shape;
+        const x = try a.alloc(f64, s.k);
+        defer a.free(x);
+        const got = try self.rig.outputBytes();
+        for (0..s.rows) |r| {
+            ref.rotated(self.xs[r * s.k ..][0..s.k], self.suh, x);
+            if (std.math.isNan(x[0]) or std.mem.indexOfNone(f64, x, &.{ 0, 1 }) != null) {
+                for (0..s.n) |j| if (!std.math.isNan(c.read(.f32, got, r * s.n + j))) return try std.fmt.bufPrint(&self.msg, "row {d} has a NaN and output {d} is a number", .{ r, j });
+                continue;
+            }
+            const p = std.mem.indexOfScalar(f64, x, 1) orelse return "a row probes no input";
+            if (std.mem.indexOfScalarPos(f64, x, p + 1, 1) != null) return "a row probes two inputs";
+            for (0..s.n / 128) |b| {
+                var v: [128]f32 = undefined;
+                for (&v, b * 128..) |*o, j| {
+                    const q = self.mats[0].q[p * s.n + j];
+                    o.* = if (self.fault == .folded) @as(f32, @floatCast(self.mats[0].w[p * s.n + j])) * (ref.unit(self.halves) * self.rows[j]) else ref.weight(self.halves, q, self.rows[j]);
+                }
+                if (self.halves != ref.fitq + 16) ref.walsh(&v);
+                for (v, b * 128..) |w, j| {
+                    var want = if (self.halves == ref.fitq + 16) w else std.math.copysign(ref.had, self.svh[j]) * w;
+                    if (s.rows > 1) want += @floatCast(ref.f16Of(self.bias[j]));
+                    const at = (r * s.n + j) * 4;
+                    const bits = std.mem.readInt(u32, got[at..][0..4], .little);
+                    if (bits != @as(u32, @bitCast(want))) return try std.fmt.bufPrint(&self.msg, "row {d}, input {d}, output {d}: 0x{x:0>8} where the reader's weights give 0x{x:0>8}", .{ r, p, j, bits, @as(u32, @bitCast(want)) });
+                }
+            }
         }
-        ref.rotate(row, 1, k, 1);
-        ref.spread(mag);
-        for (out, row, mag, 0..) |*o, want, m, i| {
-            o.* = ref.f16Of(std.mem.readInt(u16, xh[(r * k + i) * 2 ..][0..2], .little));
-            if (std.math.isFinite(want) and !(@abs(o.* - want) <= 0x1.01p-11 * @abs(want) + 0x1p-20 * m + 0x1p-25)) return error.RotatedRow;
-        }
+        return null;
     }
 
     /// The layer from x and the reader's own weights, in float64; with `acc`, the kernel's K sums in that accumulator.
     fn outputs(self: *Dense, want: []f64, mag: ?[]f64, acc: ?c.Accum, order: g.Order) !void {
         const a = self.rig.gpu.gpa;
         const s = self.shape;
-        _ = try self.replaced();
-        const xh = try a.dupe(u8, try self.rig.bytes(self.xh, s.rows * s.k * 2));
-        defer a.free(xh);
         const both = try a.alloc(f64, 2 * s.k);
         defer a.free(both);
         const x, const t = .{ both[0..s.k], both[s.k..] };
         const plain = self.halves == ref.fitq + 16;
         for (0..s.rows) |r| {
             const row = want[r * s.n ..][0..s.n];
-            try self.rotated(r, xh, x);
+            ref.rotated(self.xs[r * s.k ..][0..s.k], self.suh, x);
             for (row, 0..) |*o, j| {
                 var sum: f64 = 0;
                 var abs: f64 = 0;
@@ -263,7 +303,7 @@ pub const Dense = struct {
             }
             const sizes = if (mag) |m| m[r * s.n ..][0..s.n] else null;
             if (acc != null) for (row, self.rows) |*o, v| {
-                o.* *= ref.folded(self.halves, v);
+                o.* *= @as(f64, ref.unit(self.halves)) * v;
             };
             if (!plain) ref.finish(row, sizes, self.svh);
             for (row, self.bias[0..s.n], 0..) |*o, b, j| {
@@ -285,7 +325,7 @@ pub const Dense = struct {
 pub const Set = struct {
     a: std.mem.Allocator,
     lin: exl3.Linear,
-    dense: [8]Dense,
+    dense: [12]Dense,
     experts: *experts.Set,
 
     pub fn init(gpu: check_.Gpu, s: cuda.Stream, a: std.mem.Allocator, kernels: *std.ArrayList(g.Kernel)) !*Set {
@@ -305,6 +345,10 @@ pub const Set = struct {
             .{ .rig = rig, .lin = &self.lin, .halves = h + 12, .fault = .unsigned },
             .{ .rig = rig, .lin = &self.lin, .halves = h + 8, .group = true, .fault = .swapped },
             .{ .rig = rig, .lin = &self.lin, .halves = h + 16, .fault = .unbiased },
+            .{ .rig = rig, .lin = &self.lin, .halves = h + 8, .readback = true },
+            .{ .rig = rig, .lin = &self.lin, .halves = h + 12, .readback = true },
+            .{ .rig = rig, .lin = &self.lin, .halves = h + 16, .readback = true },
+            .{ .rig = rig, .lin = &self.lin, .halves = h + 8, .readback = true, .fault = .folded },
         };
         for (&self.dense) |*k| try kernels.append(a, k.kernel());
         self.experts = try experts.Set.init(gpu, s, a, kernels);

@@ -65,6 +65,11 @@ pub const Step = struct {
         };
     }
 
+    /// GLM-5.4's widths: 2 bits for gate and up, 2.5 for down.
+    fn halves(self: *const Step) u32 {
+        return ref.fitq + @as(u32, if (self.side == .gate_up) 4 else 5);
+    }
+
     fn mats(self: *const Step) usize {
         return if (self.side == .gate_up) 2 else 1;
     }
@@ -150,10 +155,10 @@ pub const Step = struct {
         const sk: i32 = @intCast(self.sk);
         var args: cuda.Args = .{};
         if (self.side == .gate_up) {
-            inline for (.{ self.in[0], self.in[1], self.in[2], self.in[3], self.in[4], self.out, pairs, n, sk, @as(i32, experts), @as(f32, 0), @as(i32, 0), self.table, self.table }) |v| args.add(v);
+            inline for (.{ self.in[0], self.in[1], self.in[2], self.in[3], self.in[4], self.out, pairs, n, sk, @as(i32, experts), @as(f32, 0), @as(i32, 0), self.table, self.table, ref.unit(self.halves()) }) |v| args.add(v);
             try cuda.launch.launch(try self.mod.function("tf_exl3_gateup_fitq"), .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(s.n / 128) }, .block = .{ .x = 32 } }, self.rig.s, &args);
         } else {
-            inline for (.{ self.in[0], self.in[1], self.in[2], self.y, self.in[5], self.out, pairs, n, sk, @as(i32, experts), @as(i32, slots) }) |v| args.add(v);
+            inline for (.{ self.in[0], self.in[1], self.in[2], self.y, self.in[5], self.out, pairs, n, sk, @as(i32, experts), @as(i32, slots), @as(i32, 0), ref.unit(self.halves()) }) |v| args.add(v);
             try cuda.launch.launch(try self.mod.function("tf_exl3_down_fitq"), .{ .grid = .{ .x = @intCast(s.rows), .y = @intCast(s.n / 128) }, .block = .{ .x = 32 * slots } }, self.rig.s, &args);
         }
         try self.rig.s.synchronize();
@@ -175,6 +180,7 @@ pub const Step = struct {
         var t: [4]f64 = undefined;
         const e: usize = @intCast(self.pick[p]);
         const scale = self.s[m][e * s.n ..][0..s.n];
+        const unit: f64 = ref.unit(self.halves());
         @memset(out, 0);
         @memset(mag, 0);
         for (out[0..self.share(e)], mag[0..self.share(e)], 0..) |*o, *b, j| {
@@ -184,8 +190,8 @@ pub const Step = struct {
                 sum += v.*;
                 b.* += @abs(v.*);
             }
-            o.* = (if (acc) |ac| contract.rows.sumIn(ac, order, t[0..self.sk]) else sum) * @abs(scale[j]);
-            b.* *= @abs(scale[j]);
+            o.* = (if (acc) |ac| contract.rows.sumIn(ac, order, t[0..self.sk]) else sum) * unit * @abs(scale[j]);
+            b.* *= unit * @abs(scale[j]);
         }
         ref.finish(out, mag, scale);
     }

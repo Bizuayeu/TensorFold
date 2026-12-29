@@ -20,7 +20,7 @@ pub const DType = enum(i32) { f16 = 0, bf16 = 1, f32 = 2 };
 /// The three codebooks (exl3_format.zig's, numbered as the kernel's).
 pub const Codebook = enum(u3) { inst3 = 0, mcg = 1, mul1 = 2 };
 
-/// Added to 2 * bits in `halves`: a FITQ 2.0 width (exl3_decode.cuh's FITQ), its scales fp32 with the outputs' signs.
+/// Added to 2 * bits in `halves`: a FITQ 2.0 width (FITQ in exl3_decode.cuh); svh is fp32 s_row, signed.
 pub const fitq = 64;
 pub const fitq2_tiles = @import("fitq2_tiles.zig");
 

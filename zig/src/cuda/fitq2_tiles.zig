@@ -14,6 +14,18 @@ pub fn pairWords(halves: u32, out: []align(1) u32, in: []align(1) const u32) voi
     }
 }
 
+/// A width's unit (exl3_decode.cuh's fitq_unit): the FP32 its format fixes, and 1 for plain8. Null: no kernel has it.
+pub fn unit(halves: u32) ?f32 {
+    return switch (halves -% exl3.fitq) {
+        4 => 0x1.00806p-3,
+        5 => 0x1.0ac2f4p-3,
+        8 => 0x1.ec559ep-4,
+        12 => 0x1.22cc3p-5,
+        16 => 1,
+        else => null,
+    };
+}
+
 /// An expert's entry in its width table: the width, and the 128-blocks of the split axis held of it (blocks_held).
 pub fn entry(halves: u32, blocks: usize) i32 {
     return @intCast(halves | blocks << 8);

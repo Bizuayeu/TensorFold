@@ -200,17 +200,23 @@ constexpr float HAD_SCALE = 0.08838834764831845f;   // 1 / sqrt(128)
 // plain8's output step (the head): its rows are not rotated, so only * s_row.
 __device__ __forceinline__ void plain_finish(float (&v)[4], const float* scale) {
 #pragma unroll
-    for (int j = 0; j < 4; ++j) v[j] *= __ldg(scale + j);
+    for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(v[j], __ldg(scale + j));
 }
 
-// FITQ's output step for 4 of a row's sums: * unit * s_row, H / sqrt(128), * the output sign (the scale's own sign).
-__device__ __forceinline__ void fitq_finish(float (&v)[4], int lane, const float* scale) {
+// A FITQ width's unit, the FP32 its format fixes.
+template <int K2>
+__host__ __device__ constexpr float fitq_unit() {
+    return K2 == FITQ + 4 ? 0x1.00806p-3f : K2 == FITQ + 5 ? 0x1.0ac2f4p-3f : K2 == FITQ + 8 ? 0x1.ec559ep-4f : 0x1.22cc3p-5f;
+}
+
+// FITQ's output step for 4 sums: (sum * unit) * |s_row|, the reader's order, never fused; H / sqrt(128); s_row's sign.
+__device__ __forceinline__ void fitq_finish(float (&v)[4], int lane, const float* scale, float unit) {
     float s[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) v[j] *= fabsf(s[j] = __ldg(scale + j));
+    for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(__fmul_rn(v[j], unit), fabsf(s[j] = __ldg(scale + j)));
     fwht128(v, lane);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) v[j] = copysignf(HAD_SCALE, s[j]) * v[j];
+    for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(copysignf(HAD_SCALE, s[j]), v[j]);
 }
 
 }  // namespace tf_exl3
