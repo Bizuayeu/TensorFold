@@ -23,13 +23,24 @@ __device__ __forceinline__ void split_sum(const float* z, int sk, int p, int pai
     }
 }
 
-// tf_exl3_gateup_epilogue (bf16 roundings, act_mode 0) with FITQ's output step; svh_g and svh_u are the fp32 scales.
-extern "C" __global__ void tf_exl3_gateup_fitq(const GateUpArgs a) {
+struct FitqGateUpArgs {
+    GateUpArgs g;  // svh_g and svh_u: the fp32 scales
+    const int* k2_g;  // int32 [E], the width tables the grouped products took
+    const int* k2_u;
+};
+
+// tf_exl3_gateup_epilogue (bf16 roundings, act_mode 0) with FITQ's output step; zeros past an expert's share.
+extern "C" __global__ void tf_exl3_gateup_fitq(const FitqGateUpArgs c) {
+    const GateUpArgs& a = c.g;
     const int p = blockIdx.x, lane = threadIdx.x, col = blockIdx.y * 128 + 4 * lane;
     const int e = a.pick[p];
     if (e < 0 || e >= a.experts) return;
     const size_t at = (size_t)e * a.n + col;
-    float g[4], u[4];
+    float g[4] = {0.f, 0.f, 0.f, 0.f}, u[4];
+    if ((int)blockIdx.y >= min(blocks_held(c.k2_g[e]), blocks_held(c.k2_u[e]))) {  // no partials were written here
+        gateup_store(a, p, col, lane, g);
+        return;
+    }
     split_sum(a.z, a.sk, p, a.p, a.n, col, g);
     split_sum(a.z + (size_t)a.sk * a.p * a.n, a.sk, p, a.p, a.n, col, u);
     fitq_finish(g, lane, reinterpret_cast<const float*>(a.svh_g) + at);

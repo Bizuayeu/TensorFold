@@ -9,6 +9,27 @@ pub const fitq = exl3.fitq;
 pub const rotate = core.exl3_format.rotate;
 pub const root = @sqrt(128.0);
 
+/// The experts' fixtures: a layer of four, two picked a row.
+pub const experts = 4;
+pub const slots = 2;
+pub const Side = enum { gate_up, down };
+
+pub fn sh(rows: usize, n: usize, k: usize) core.contract.spec.Shape {
+    return .{ .rows = rows, .n = n, .k = k };
+}
+
+/// Blocks of the split axis expert `e` holds of `all`: every other expert one fewer, as an uneven rank's.
+pub fn held(all: usize, e: usize) usize {
+    return if (all > 1 and e % 2 == 1) all - 1 else all;
+}
+
+pub fn picks(rng: std.Random, out: []i32) void {
+    for (0..out.len / slots) |r| {
+        const first = rng.uintLessThan(usize, experts);
+        for (0..slots) |i| out[r * slots + i] = @intCast((first + i) % experts);
+    }
+}
+
 fn codeOf(halves: u32) codes.Code {
     return switch (halves - fitq) {
         4 => .fq2,
@@ -23,6 +44,7 @@ fn codeOf(halves: u32) codes.Code {
 pub const Matrix = struct {
     words: []u32 = &.{},
     w: []f64 = &.{}, // [k][n], less the code's centre and before any scale
+    q: []u8 = &.{}, // [k][n], as stored
 
     pub fn random(a: std.mem.Allocator, rng: std.Random, halves: u32, k: usize, n: usize, paired: bool) !Matrix {
         const per = exl3.tileWords(halves);
@@ -30,13 +52,16 @@ pub const Matrix = struct {
         errdefer a.free(words);
         const w = try a.alloc(f64, k * n);
         errdefer a.free(w);
+        const all = try a.alloc(u8, k * n);
+        errdefer a.free(all);
         rng.bytes(std.mem.sliceAsBytes(words));
         if (halves == fitq + 16) { // plain8: output by output, its 16 inputs in order
             const b = std.mem.sliceAsBytes(words);
             for (0..k / 16) |kt| for (0..n) |j| for (0..16) |i| {
+                all[(16 * kt + i) * n + j] = b[(kt * n + j) * 16 + i];
                 w[(16 * kt + i) * n + j] = @as(f64, @floatFromInt(b[(kt * n + j) * 16 + i])) - 128;
             };
-            return .{ .words = words, .w = w };
+            return .{ .words = words, .w = w, .q = all };
         }
         const code = codeOf(halves);
         var q: [256]u8 = undefined;
@@ -45,21 +70,35 @@ pub const Matrix = struct {
             const tile = words[(kt * (n / 16) + nt) * per ..][0..per];
             codes.decodeTile(code, std.mem.sliceAsBytes(tile), &q);
             for (0..16) |j| for (0..16) |i| {
+                all[(16 * kt + i) * n + 16 * nt + j] = q[16 * j + i];
                 w[(16 * kt + i) * n + 16 * nt + j] = @as(f64, @floatFromInt(q[16 * j + i])) - code.spec().centre32();
             };
             if (!paired) continue;
             @memcpy(stored[0..per], tile);
             exl3.fitq2_tiles.pairWords(halves, tile, stored[0..per]);
         };
-        return .{ .words = words, .w = w };
+        return .{ .words = words, .w = w, .q = all };
     }
 
     pub fn deinit(m: *Matrix, a: std.mem.Allocator) void {
         a.free(m.words);
         a.free(m.w);
+        a.free(m.q);
         m.* = .{};
     }
 };
+
+/// The reader's own weight of stored value `q` under its row's scale, FP32 as it rounds it (before signs and rotation).
+pub fn weight(halves: u32, q: u8, s_row: f32) f32 {
+    if (halves == fitq + 16) return codes.plain8Weight(q, s_row);
+    const s = codeOf(halves).spec();
+    return codes.weight(s, q, s.unit32(), s_row);
+}
+
+/// The one scale a kernel takes for that row: the code's unit times `s_row`, rounded once.
+pub fn folded(halves: u32, s_row: f32) f32 {
+    return if (halves == fitq + 16) s_row else codeOf(halves).spec().unit32() * s_row;
+}
 
 pub fn f16Of(bits: u16) f64 {
     return @as(f16, @bitCast(bits));
@@ -79,12 +118,8 @@ pub fn signs(rng: std.Random, out: []u16) void {
     for (out) |*v| v.* = if (rng.boolean()) 0xbc00 else 0x3c00;
 }
 
-/// FITQ's output step in float64: the scales' sizes, the rotation, then the outputs' signs; `mag` follows the terms.
+/// FITQ's output step in float64 on scaled sums: the rotation, then the outputs' signs; `mag` follows the terms.
 pub fn finish(row: []f64, mag: ?[]f64, s: []const f32) void {
-    for (row, s, 0..) |*o, v, j| {
-        o.* *= @abs(v);
-        if (mag) |m| m[j] *= @abs(v);
-    }
     rotate(row, 1, row.len, 1);
     if (mag) |m| spread(m);
     for (row, s) |*o, v| o.* = if (v < 0) -o.* else o.*;

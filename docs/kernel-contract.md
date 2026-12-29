@@ -672,12 +672,15 @@ same GPU buffers for both split and single globals; `block` is checked against f
 `16 + K/16 + 1`, a two-stage exact-FP32 stress witness across sequential/pairwise/strided orders, and one planted
 control per kernel swapping the gate/up global scales (`shapes`).
 
-CUDA also checks FITQ 2.0 on the EXL3 kernels (`contract_fitq2.zig`, `contract_fitq2_experts.zig`): dense layers at 4 and
-6 bits and plain8 (`tf_exl3_linear_{72,76,80}`), the experts' grouped products at 2, 2.5 and 4 bits
-(`tf_exl3_grouped_fitq_{4,5,8}`) with uneven shares, and the two output steps, each against float64 over weights core's
-own FITQ reader decodes. A projection group must equal its members alone, and the prompt kernels must equal decode, byte
-for byte. Eight controls: tiles in their stored word order (dense and experts), outputs without their signs (dense and
-both output steps), a width table one block short, and scales swapped in a group and between gate and up.
+CUDA also checks FITQ 2.0 on the EXL3 kernels (`contract_fitq2.zig`, `contract_fitq2_step.zig`,
+`contract_fitq2_experts.zig`): dense layers at 4 and 6 bits and plain8 (`tf_exl3_linear_{72,76,80}`) with and without a
+bias, the experts' grouped products at 2, 2.5 and 4 bits (`tf_exl3_grouped_fitq_{4,5,8}`) with uneven shares, and the two
+output steps, each against float64. The dense reference starts from the raw input and core's own FITQ reader's FP32
+weights. The kernels sum exact values and scale each sum once, where the reader rounds every weight, so the two agree
+within the stated bound and not bit for bit. A projection group must equal its members alone, and the prompt kernels must
+equal decode, byte for byte, over scratch filled with NaNs. Ten controls: tiles in their stored word order (dense and
+experts), outputs without their signs (dense and both output steps) or their bias, a width table one block short, an
+output step past its expert's share, and scales swapped in a group and between gate and up.
 
 HIP also checks EXL3's projections for decode rows (`exl3/exl3.hip`, CUDA's `exl3_block/linear.cu`): `tf_exl3_rot_in`
 (bf16 rows times suh, rotated by 128 and rounded to fp16) and `tf_exl3_linear` at 2, 3, 4, 5, 6 and 8 bits (mul1) on 4

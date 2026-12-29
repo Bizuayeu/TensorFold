@@ -36,6 +36,7 @@ fn fitqBuilt(l: ex.Layer, gu: u32, d: u32) bool {
 }
 pub fn eligible(l: ex.Layer) bool {
     const w = widths(l);
+    if (@max(l.uniform_k2, l.uniform_k2_gu, l.uniform_k2_d) > fitq and (l.codebook != .mul1 or l.mixed_gu | l.mixed_d != 0 or !fitqBuilt(l, w.gu, w.d))) return false;
     const gu = built(w.gu) or builtMixed(l.mixed_gu);
     const d = built(w.d) or builtMixed(l.mixed_d);
     const cb_ok = (l.codebook == .mcg and gu and d) or (l.codebook == .mul1 and ((w.gu == 8 and w.d == 8) or fitqBuilt(l, w.gu, w.d)));

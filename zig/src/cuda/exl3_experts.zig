@@ -150,6 +150,14 @@ fn fitqIndex(k2: u32) !usize {
     return error.UnsupportedExl3Width;
 }
 
+/// A FITQ layer's grouped kernels for gate/up and for down; null for EXL3, an error where its widths disagree.
+fn fitqKernels(l: Layer) !?[2]usize {
+    if (@max(l.uniform_k2, l.uniform_k2_gu, l.uniform_k2_d) <= exl3.fitq) return null;
+    const w = prompt.widths(l);
+    if (l.codebook != .mul1 or l.act_mode != 0 or l.mixed_gu != 0 or l.mixed_d != 0) return error.UnsupportedExl3Width;
+    return .{ try fitqIndex(w.gu), try fitqIndex(w.d) };
+}
+
 /// The loaded kernels.
 pub const Experts = struct {
     mod: Module,
@@ -266,10 +274,8 @@ pub const Experts = struct {
         const ucount = if (items) it.?.plan.counts else sc.count;
         const members = if (items) it.?.plan.members else sc.members;
         const maxm_a: i32 = if (items) i32d(tile) else i32d(rows);
-        const fitq = l.uniform_k2_gu > exl3.fitq;
-        if (fitq and (wide or l.act_mode != 0)) return error.TileNotBuilt;
-        const fitq_gu = if (fitq) try fitqIndex(l.uniform_k2_gu) else 0;
-        const fitq_d = if (fitq) try fitqIndex(l.uniform_k2_d) else 0;
+        const fitq = try fitqKernels(l);
+        if (fitq != null and wide) return error.TileNotBuilt;
         const proj = if (wide) e.wide else e.grouped[@backingInt(l.codebook)];
         const cols: usize = if (wide) 64 else 128;
         const std_a: i32 = if (items) 1 else 0;
@@ -305,7 +311,7 @@ pub const Experts = struct {
         r.add(i32d(l.experts));
 
         // Finish four gate/up splits in the original order within one block.
-        const fold: ?Function = if (!fitq and !l.shared_input and items and !wide and l.codebook == .mul1 and g_sk == 4 and (d / 16) % 16 == 0) e.gateup_fold else null;
+        const fold: ?Function = if (fitq == null and !l.shared_input and items and !wide and l.codebook == .mul1 and g_sk == 4 and (d / 16) % 16 == 0) e.gateup_fold else null;
         const fold_items: usize = @min(nx, @max(1, (6 << 20) / (tile * d * 2)));
         const ep_sk: usize = if (fold != null) 1 else g_sk;
         try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = if (l.shared_input) 1 else 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
@@ -313,7 +319,7 @@ pub const Experts = struct {
         const kw = prompt.widths(l);
         const narrow_k8 = !wide and l.codebook == .mul1 and e.sm_count >= high_sm_min;
         const gu_k8 = narrow_k8 and kw.gu == 8 and w % 64 == 0;
-        const gu_fn = if (fitq) e.fitq[fitq_gu] else if (gu_k8) e.k8_nt4 else proj;
+        const gu_fn = if (fitq) |f| e.fitq[f[0]] else if (gu_k8) e.k8_nt4 else proj;
         const gu_cols: usize = if (gu_k8) 64 else cols;
         var g: launch_.Args = .{};
         g.add(sc.xg);
@@ -353,6 +359,7 @@ pub const Experts = struct {
         ep.add(l.limit);
         ep.add(l.act_mode);
         if (l.act_mode == 3) for (l.caps) |c| ep.add(c); // tf_exl3_gateup_capped's CappedArgs
+        if (fitq != null) for ([_]u64{ l.gate_k2, l.up_k2 }) |t| ep.add(t); // FitqGateUpArgs
         if (fold) |f| {
             var first: usize = 0;
             while (first < nx) : (first += fold_items) {
@@ -362,11 +369,11 @@ pub const Experts = struct {
                 try launch_.launch(f, .{ .grid = .{ .x = @intCast(n), .y = @intCast(w / 128), .z = 2 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &fa);
             }
         }
-        try launch_.launch(if (fitq) e.fitq_gateup else if (l.act_mode == 3) e.capped else e.gateup, .{ .grid = .{ .x = @intCast(p), .y = @intCast(w / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ep);
+        try launch_.launch(if (fitq != null) e.fitq_gateup else if (l.act_mode == 3) e.capped else e.gateup, .{ .grid = .{ .x = @intCast(p), .y = @intCast(w / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ep);
 
         const dn_k8_nt2 = narrow_k8 and kw.d == 8 and rows <= 2 and d % 32 == 0;
         const dn_k8_nt4 = !dn_k8_nt2 and narrow_k8 and kw.d == 8 and d % 64 == 0;
-        const dn_fn = if (fitq) e.fitq[fitq_d] else if (dn_k8_nt2) e.k8_nt2 else if (dn_k8_nt4) e.k8_nt4 else proj;
+        const dn_fn = if (fitq) |f| e.fitq[f[1]] else if (dn_k8_nt2) e.k8_nt2 else if (dn_k8_nt4) e.k8_nt4 else proj;
         const dn_cols: usize = if (dn_k8_nt2) 32 else if (dn_k8_nt4) 64 else cols;
         var dn: launch_.Args = .{};
         dn.add(sc.xd);
@@ -391,7 +398,7 @@ pub const Experts = struct {
         dn.add(std_a);
         dn.add(skip_a);
         // Finish unweighted slot outputs directly when the down projection has one split.
-        const down_items: ?Function = if (!fitq and items and !wide and l.codebook == .mul1 and d_sk == 1 and wts == 0) e.down_items else null;
+        const down_items: ?Function = if (fitq == null and items and !wide and l.codebook == .mul1 and d_sk == 1 and wts == 0) e.down_items else null;
         if (down_items) |f| {
             dn.add(l.svh_d);
             dn.add(if (ey != 0) ey else sc.y);
@@ -411,7 +418,7 @@ pub const Experts = struct {
         cb.add(i32d(d_sk));
         cb.add(i32d(l.experts));
         cb.add(i32d(slots));
-        try launch_.launch(if (fitq) e.fitq_down else e.down_combine, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = @intCast(32 * slots), .y = 1, .z = 1 } }, s, &cb);
+        try launch_.launch(if (fitq != null) e.fitq_down else e.down_combine, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = @intCast(32 * slots), .y = 1, .z = 1 } }, s, &cb);
     }
 };
 
@@ -423,25 +430,52 @@ test "the plan matches experts.py's for known shapes" {
     try std.testing.expectError(error.TileNotBuilt, plan(300, 256, true));
 }
 
-test "the scratch layout is 256-aligned and covered by scratchBytes" {
-    const l: Layer = .{
-        .gate = 0,
-        .up = 0,
-        .down = 0,
-        .gate_k2 = 0,
-        .up_k2 = 0,
-        .down_k2 = 0,
-        .suh_g = 0,
-        .suh_u = 0,
-        .svh_g = 0,
-        .svh_u = 0,
-        .suh_d = 0,
-        .svh_d = 0,
-        .experts = 9,
-        .dims = 512,
-        .width = 256,
-        .codebook = .mul1,
+fn testLayer() Layer {
+    var l = std.mem.zeroes(Layer);
+    l.experts = 9;
+    l.dims = 512;
+    l.width = 256;
+    l.codebook = .mul1;
+    return l;
+}
+
+test "a FITQ layer's widths: one for all or one a side, and every other pairing refused before a launch" {
+    const h = exl3.fitq;
+    var l = testLayer();
+    const Case = struct { all: u32 = 0, gu: u32 = 0, d: u32 = 0, want: ?[2]usize = null, refused: bool = false };
+    for ([_]Case{
+        .{},
+        .{ .all = 8 },
+        .{ .gu = 6, .d = 8 },
+        .{ .all = h + 4, .want = .{ 0, 0 } },
+        .{ .all = h + 8, .gu = h + 8, .want = .{ 2, 2 } },
+        .{ .gu = h + 4, .d = h + 5, .want = .{ 0, 1 } },
+        .{ .gu = h + 4, .refused = true },
+        .{ .d = h + 5, .refused = true },
+        .{ .gu = h + 4, .d = 8, .refused = true },
+        .{ .all = h + 4, .gu = 8, .d = 8, .refused = true },
+        .{ .all = h + 4, .gu = h + 5, .refused = true },
+        .{ .all = h + 12, .refused = true },
+    }) |t| {
+        l.uniform_k2, l.uniform_k2_gu, l.uniform_k2_d = .{ t.all, t.gu, t.d };
+        if (t.refused) {
+            try std.testing.expectError(error.UnsupportedExl3Width, fitqKernels(l));
+            try std.testing.expect(!prompt.eligible(l));
+        } else try std.testing.expectEqual(t.want, try fitqKernels(l));
+    }
+    l.uniform_k2, l.uniform_k2_gu, l.uniform_k2_d = .{ 0, h + 4, h + 5 };
+    for ([_]Codebook{ .mcg, .mul1 }) |cb| for ([_]u32{ 0, 1 << 4 }) |mask| {
+        l.codebook = cb;
+        l.mixed_gu = mask;
+        l.shared_input = true;
+        const good = cb == .mul1 and mask == 0;
+        try std.testing.expectEqual(good, prompt.eligible(l));
+        if (good) _ = try fitqKernels(l) else try std.testing.expectError(error.UnsupportedExl3Width, fitqKernels(l));
     };
+}
+
+test "the scratch layout is 256-aligned and covered by scratchBytes" {
+    const l = testLayer();
     const bytes = try scratchBytes(l, 64, 8);
     var buf: [4096]u8 align(256) = undefined;
     const sc = try scratch(@intFromPtr(&buf), l, 64, 8);

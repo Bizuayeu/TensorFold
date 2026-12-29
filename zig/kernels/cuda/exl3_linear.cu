@@ -71,8 +71,15 @@ __device__ __forceinline__ void store4(void* p, int dtype, size_t i, const float
 // The finished outputs of one row's 128 columns from their fp32 sums (4 a lane): H / sqrt(128), * svh, + bias.
 template <int K2 = 0>
 __device__ __forceinline__ void finish(float (&v)[4], int lane, const half* svh, const half* bias, int col) {
-    if constexpr (K2 == FITQ + 16) return plain_finish(v, reinterpret_cast<const float*>(svh) + col);
-    if constexpr (K2 > FITQ) return fitq_finish(v, lane, reinterpret_cast<const float*>(svh) + col);
+    if constexpr (K2 > FITQ) {
+        const float* scale = reinterpret_cast<const float*>(svh) + col;
+        if constexpr (K2 == FITQ + 16) plain_finish(v, scale);
+        else fitq_finish(v, lane, scale);
+        if (!bias) return;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) v[j] += __half2float(__ldg(bias + col + j));
+        return;
+    }
     fwht128(v, lane);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
