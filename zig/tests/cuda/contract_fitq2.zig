@@ -31,7 +31,7 @@ pub const Dense = struct {
     lin: *exl3.Linear,
     halves: u32,
     group: bool = false,
-    readback: bool = false, // rows that rotate to a single 1: each output is made of the reader's weights alone
+    readback: bool = false, // rows of a few inputs whose sums are exact: every output's bits are known
     fault: Fault = .none,
     shape: c.Shape = undefined,
     mats: [2]ref.Matrix = @splat(.{}),
@@ -86,7 +86,7 @@ pub const Dense = struct {
             .accum = .none,
             .depth = noSums,
             .out = .f32,
-            .nan = .{ .stated = "a row with a NaN is all NaN; every other row keeps the reader's bits" },
+            .nan = .{ .stated = "a row with a NaN is all NaN; every other row keeps the format's bits" },
             .served = &served,
         } else .{
             .name = name,
@@ -195,10 +195,17 @@ pub const Dense = struct {
         if (fill == .stress) for (x, 0..) |*v, i| {
             v.* = if (i % 128 == 0) c.toBf16(46336) else 0;
         };
-        if (self.readback) for (0..s.rows) |r| { // a Walsh row of 0x3db5, 1/sqrt(128) in bf16, with the input signs taken off
+        if (self.readback) for (0..s.rows) |r| { // Walsh rows less the input signs: 0x3db5 rotates to 1, 0x3d80 to 0.707
             const row = x[r * s.k ..][0..s.k];
-            const p = rng.uintLessThan(usize, s.k);
-            for (row, suh, 0..) |*v, sign, i| v.* = if (i / 128 != p / 128) 0 else 0x3db5 | (sign & 0x8000) ^ @as(u16, @intCast(@popCount(p & i & 127) & 1)) << 15;
+            const on = 1 + r % @min(4, s.k / 128); // inputs probed, each in its own block
+            const first = rng.uintLessThan(usize, s.k / 128);
+            @memset(row, 0);
+            for (0..on) |q| {
+                const b = 128 * ((first + q) % (s.k / 128));
+                const p = rng.uintLessThan(usize, 128);
+                const value: u16 = if (q % 2 == 0) 0x3db5 else 0x3d80;
+                for (row[b..][0..128], suh[b..][0..128], 0..) |*v, sign, i| v.* = value | (sign & 0x8000) ^ @as(u16, @intCast(@popCount(p & i) & 1)) << 15;
+            }
             if (fill == .nonfinite and r == 1) row[3] = 0x7fc0;
         };
         self.x = try self.rig.input(std.mem.sliceAsBytes(x));
@@ -244,34 +251,49 @@ pub const Dense = struct {
         return self.members() * self.shape.rows * self.shape.n;
     }
 
-    /// Every output against the reader's FP32 weights of the one input its row probes, bit for bit.
+    /// Every output, bit for bit: FITQ's `s_row * unit * sum` over a row's inputs; for one input, the reader's weight.
     fn reads(self: *Dense) !?[]const u8 {
         const a = self.rig.gpu.gpa;
         const s = self.shape;
+        const plain = self.halves == ref.fitq + 16;
         const x = try a.alloc(f64, s.k);
         defer a.free(x);
         const got = try self.rig.outputBytes();
         for (0..s.rows) |r| {
             ref.rotated(self.xs[r * s.k ..][0..s.k], self.suh, x);
-            if (std.math.isNan(x[0]) or std.mem.indexOfNone(f64, x, &.{ 0, 1 }) != null) {
+            const nan = for (x) |v| {
+                if (std.math.isNan(v)) break true;
+            } else false;
+            if (nan) {
                 for (0..s.n) |j| if (!std.math.isNan(c.read(.f32, got, r * s.n + j))) return try std.fmt.bufPrint(&self.msg, "row {d} has a NaN and output {d} is a number", .{ r, j });
                 continue;
             }
-            const p = std.mem.indexOfScalar(f64, x, 1) orelse return "a row probes no input";
-            if (std.mem.indexOfScalarPos(f64, x, p + 1, 1) != null) return "a row probes two inputs";
             for (0..s.n / 128) |b| {
                 var v: [128]f32 = undefined;
                 for (&v, b * 128..) |*o, j| {
-                    const q = self.mats[0].q[p * s.n + j];
-                    o.* = if (self.fault == .folded) @as(f32, @floatCast(self.mats[0].w[p * s.n + j])) * (ref.unit(self.halves) * self.rows[j]) else ref.weight(self.halves, q, self.rows[j]);
+                    var sum: f64 = 0;
+                    var on: usize = 0;
+                    var one: ?usize = null;
+                    for (x, 0..) |in, i| if (in != 0) {
+                        sum += in * self.mats[0].w[i * s.n + j];
+                        on += 1;
+                        one = if (in == 1) i else null;
+                    };
+                    const exact: f32 = @floatCast(sum);
+                    if (exact != sum or on == 0) return "a row's sum is not exact";
+                    const unit = ref.unit(self.halves);
+                    o.* = if (self.fault == .folded) exact * (unit * self.rows[j]) else (exact * unit) * self.rows[j];
+                    if (self.fault == .none and on == 1 and one != null) {
+                        const w = ref.weight(self.halves, self.mats[0].q[one.? * s.n + j], self.rows[j]);
+                        if (@as(u32, @bitCast(w)) != @as(u32, @bitCast(o.*))) return "one input does not give the reader's weight";
+                    }
                 }
-                if (self.halves != ref.fitq + 16) ref.walsh(&v);
+                if (!plain) ref.walsh(&v);
                 for (v, b * 128..) |w, j| {
-                    var want = if (self.halves == ref.fitq + 16) w else std.math.copysign(ref.had, self.svh[j]) * w;
+                    var want = if (plain) w else std.math.copysign(ref.had, self.svh[j]) * w;
                     if (s.rows > 1) want += @floatCast(ref.f16Of(self.bias[j]));
-                    const at = (r * s.n + j) * 4;
-                    const bits = std.mem.readInt(u32, got[at..][0..4], .little);
-                    if (bits != @as(u32, @bitCast(want))) return try std.fmt.bufPrint(&self.msg, "row {d}, input {d}, output {d}: 0x{x:0>8} where the reader's weights give 0x{x:0>8}", .{ r, p, j, bits, @as(u32, @bitCast(want)) });
+                    const bits = std.mem.readInt(u32, got[(r * s.n + j) * 4 ..][0..4], .little);
+                    if (bits != @as(u32, @bitCast(want))) return try std.fmt.bufPrint(&self.msg, "row {d}, output {d}: 0x{x:0>8} where the format gives 0x{x:0>8}", .{ r, j, bits, @as(u32, @bitCast(want)) });
                 }
             }
         }

@@ -98,12 +98,14 @@ pub const Grouped = struct {
         const blocks = (if (self.side == .down) s.k else s.n) / 128;
         var tp: [2][experts]u64 = undefined;
         for (0..self.count_()) |m| for (0..experts) |e| {
-            const own = 128 * held(blocks, e);
+            const own = 128 * if (m == 1) ref.heldUp(blocks, e) else held(blocks, e);
             self.mats[m][e] = try ref.Matrix.random(a, rng, self.halves, if (self.side == .down) own else s.k, if (self.side == .down) s.n else own, self.fault != .unpaired);
             tp[m][e] = try self.rig.input(std.mem.sliceAsBytes(self.mats[m][e].words));
         };
-        var table: [experts]i32 = undefined;
-        for (&table, 0..) |*v, e| v.* = tiles.entry(self.halves, held(blocks, e) - @as(usize, if (self.fault == .short and held(blocks, e) > 1) 1 else 0));
+        var table: [2][experts]i32 = undefined;
+        for (&table, [_]*const fn (usize, usize) usize{ held, ref.heldUp }) |*t, own| for (t, 0..) |*v, e| {
+            v.* = tiles.entry(self.halves, own(blocks, e) - @as(usize, if (self.fault == .short and own(blocks, e) > 1) 1 else 0));
+        };
         var ids: [experts]i32 = undefined;
         const members = try a.alloc(i32, experts * s.rows);
         defer a.free(members);
@@ -122,8 +124,9 @@ pub const Grouped = struct {
         const x = try self.rig.input(std.mem.sliceAsBytes(self.x));
         const t0 = try self.rig.input(std.mem.sliceAsBytes(&tp[0]));
         const two = self.side == .gate_up;
-        const w = try self.rig.input(std.mem.sliceAsBytes(&table));
-        self.in = .{ x, if (two) x + pairs * s.k * 2 else x, t0, if (two) try self.rig.input(std.mem.sliceAsBytes(&tp[1])) else t0, w, w, try self.rig.input(std.mem.sliceAsBytes(ids[0..self.used])), try self.rig.input(std.mem.asBytes(&@as(i32, @intCast(self.used)))), try self.rig.input(std.mem.sliceAsBytes(members)) };
+        const w = try self.rig.input(std.mem.sliceAsBytes(&table[0]));
+        const wu = try self.rig.input(std.mem.sliceAsBytes(&table[1]));
+        self.in = .{ x, if (two) x + pairs * s.k * 2 else x, t0, if (two) try self.rig.input(std.mem.sliceAsBytes(&tp[1])) else t0, w, if (two) wu else w, try self.rig.input(std.mem.sliceAsBytes(ids[0..self.used])), try self.rig.input(std.mem.asBytes(&@as(i32, @intCast(self.used)))), try self.rig.input(std.mem.sliceAsBytes(members)) };
         self.out = try self.rig.output(self.count() * 4);
         return true;
     }
@@ -243,7 +246,7 @@ pub const Prompt = struct {
             var ptrs: [experts]u64 = undefined;
             var table: [experts]i32 = undefined;
             for (&ptrs, &table, 0..) |*p, *t, e| {
-                const blocks = held(width / 128, e);
+                const blocks = if (i == 1) ref.heldUp(width / 128, e) else held(width / 128, e);
                 const own = 128 * blocks;
                 var m = try ref.Matrix.random(a, rng, code, if (i == 2) own else dims, if (i == 2) dims else own, true);
                 defer m.deinit(a);
@@ -293,6 +296,8 @@ pub const Prompt = struct {
     pub fn run(self: *Prompt) !void {
         var l = self.l;
         if (self.swapped) std.mem.swap(u64, &l.svh_g, &l.svh_u);
+        const xd: cuda.DeviceBuffer = .{ .d = self.rig.gpu.d, .ptr = self.sc.xd, .len = self.shape.rows * slots * self.l.width * 2 };
+        try xd.fill8(0xff, self.rig.s.handle); // a NaN wherever no launch writes
         try self.k.run(self.e, self.router, self.rig.s, l, self.x, l.dims, self.pick, self.shape.rows, self.sc, self.plan, self.out, null);
         try self.rig.s.synchronize();
     }
@@ -304,16 +309,16 @@ pub const Prompt = struct {
         return self.rig.bytes(self.decode.y, self.count() * 4);
     }
 
-    /// decode's activations past each expert's share: zeros, whatever the memory held before.
-    fn past(self: *Prompt) !?[]const u8 {
+    /// Activations at `at` past each expert's share: zeros, whatever the memory held before.
+    fn past(self: *Prompt, at: u64, whose: []const u8) !?[]const u8 {
         const w = self.l.width;
         const pairs = self.shape.rows * slots;
         const pick = try self.rig.gpu.gpa.dupe(u8, try self.rig.bytes(self.pick, pairs * 4));
         defer self.rig.gpu.gpa.free(pick);
-        const xd = try self.rig.bytes(self.decode.xd, pairs * w * 2);
+        const xd = try self.rig.bytes(at, pairs * w * 2);
         for (0..pairs) |p| {
             const e: usize = std.mem.readInt(u32, pick[p * 4 ..][0..4], .little);
-            for (128 * held(w / 128, e)..w) |j| if (c.read(.f16, xd, p * w + j) != 0) return try std.fmt.bufPrint(&self.msg, "pair {d}: activation {d} is past its expert's share and not zero", .{ p, j });
+            for (128 * ref.heldBoth(w / 128, e)..w) |j| if (c.read(.f16, xd, p * w + j) != 0) return try std.fmt.bufPrint(&self.msg, "{s} pair {d}: activation {d} is past its expert's share and not zero", .{ whose, p, j });
         }
         return null;
     }
@@ -321,7 +326,8 @@ pub const Prompt = struct {
     pub fn check(self: *Prompt, _: g.Gate) !?[]const u8 {
         const got = try self.rig.outputBytes();
         if (std.mem.indexOfDiff(u8, got, try self.replaced())) |at| return try std.fmt.bufPrint(&self.msg, "byte {d} of {d} differs from decode's", .{ at, got.len });
-        if (try self.past()) |why| return why;
+        if (try self.past(self.decode.xd, "decode")) |why| return why;
+        if (try self.past(self.sc.xd, "prompt")) |why| return why;
         for (0..self.count()) |i| if (!std.math.isFinite(c.read(.f32, got, i))) return null;
         return "no output is non-finite: the planted values prove nothing";
     }

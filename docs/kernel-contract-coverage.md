@@ -243,15 +243,16 @@ fp64 relu-summed head dots with one control leaving out each row's last head (`s
 
 CUDA also checks FITQ 2.0 on the EXL3 kernels (`contract_fitq2.zig`, `contract_fitq2_step.zig`,
 `contract_fitq2_experts.zig`): dense layers at 4 and 6 bits and plain8 (`tf_exl3_linear_{72,76,80}`) with and without a
-bias, the experts' grouped products at 2, 2.5 and 4 bits (`tf_exl3_grouped_fitq_{4,5,8}`) with uneven shares, and the two
-output steps, each against float64. The dense reference starts from the raw input and core's own FITQ reader's FP32
-weights, and takes nothing from the device. A sum is scaled in the reader's order, `(sum * unit) * s_row`, as Metal's
-FITQ 2.0 kernels scale theirs. So raw inputs that rotate to a single 1 read each weight back bit for bit, through the
-output rotation, signs and bias. A projection group must equal its members alone, and the prompt kernels must equal
-decode, byte for byte, over scratch filled with NaNs. Eleven controls: tiles in their stored word order (dense and
-experts), outputs without their signs (dense and both output steps) or their bias, weights read back under one folded
-scale, a width table one block short, an output step past its expert's share, and scales swapped in a group and between
-gate and up.
+bias, the experts' grouped products at 2, 2.5 and 4 bits (`tf_exl3_grouped_fitq_{4,5,8}`) with uneven shares, gate's and
+up's unequal too, and the two output steps, each against float64. The dense reference starts from the raw input and
+core's own FITQ reader's FP32 weights, and takes nothing from the device. A sum is scaled in the reader's order, `(sum *
+unit) * s_row`, as Metal's FITQ 2.0 kernels scale theirs. So raw inputs that rotate to a single 1 read the reader's
+weights back bit for bit, and up to four active inputs give the bits of FITQ's own `s_row * unit * sum`, through the
+output rotation, signs and bias. A sum over weights the reader rounds first is another sum, held to the float64 bound. A
+projection group must equal its members alone, and the prompt kernels must equal decode, byte for byte, over scratch
+filled with NaNs. Eleven controls: tiles in their stored word order (dense and experts), outputs without their signs
+(dense and both output steps) or their bias, weights read back under one folded scale, a width table one block short, an
+output step past its expert's share, and scales swapped in a group and between gate and up.
 
 HIP also checks EXL3's projections for decode rows (`exl3/exl3.hip`, CUDA's `exl3_block/linear.cu`): `tf_exl3_rot_in`
 (bf16 rows times suh, rotated by 128 and rounded to fp16) and `tf_exl3_linear` at 2, 3, 4, 5, 6 and 8 bits (mul1) on 4

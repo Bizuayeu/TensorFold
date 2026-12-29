@@ -39,7 +39,7 @@ __device__ __forceinline__ void tgateup_exact(const half* __restrict__ Xg, const
         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items,
         const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_g,
         const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd, int K, int N,
-        int xdiv, float limit, int act_mode, unsigned char* smem_raw, int* rows_sh, int held) {
+        int xdiv, float limit, int act_mode, unsigned char* smem_raw, int* rows_sh, int held, int held_up = 0) {
     const int cb = blockIdx.x, item = blockIdx.y;
     const int e = items[3 * item], first = items[3 * item + 1], cnt = items[3 * item + 2];
     if (threadIdx.x < E_TPM) rows_sh[threadIdx.x] = (int)threadIdx.x < cnt ? members[first + threadIdx.x] : -1;
@@ -78,7 +78,8 @@ __device__ __forceinline__ void tgateup_exact(const half* __restrict__ Xg, const
             const int q = idx / PIECES, part = idx % PIECES;
             int wm, wnt;
             ttile<2>(q, cb, wm, wnt);
-            const uint32_t* src = (wm ? T1 : T0) + ((size_t)chunk * NTILES + wnt) * TW + part * 4;
+            const int row = K2 > FITQ && wm ? held_up >> 4 : NTILES;  // tiles in a row of the matrix, by its own share
+            const uint32_t* src = (wm ? T1 : T0) + ((size_t)chunk * row + wnt) * TW + part * 4;
             cp_async16(wdst + (size_t)q * TW + part * 4, src, true);
         }
     };
@@ -354,16 +355,25 @@ __device__ __forceinline__ void prompt_gu_exact(const half* __restrict__ Xg, con
         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items,
         const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_g,
         const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd, int K, int N,
-        int xdiv, float limit, int act_mode, int skip, const int* held = nullptr) {
+        int xdiv, float limit, int act_mode, int skip, const int* held = nullptr, const int* held_u = nullptr) {
     const int item = blockIdx.y;
     if (item >= counts[0]) return;
     const int e = items[3 * item];
     if (e == skip) return;
     const int own = held ? 128 * blocks_held(held[e]) : N; // the outputs this rank holds of the expert
-    if (held && (int)blockIdx.x * 128 >= own) return;
+    int own_up = 0;
+    if constexpr (K2 > FITQ) {
+        own_up = 128 * blocks_held(held_u[e]);
+        if ((int)blockIdx.x * 128 >= min(own, own_up)) {  // past either matrix's share the activations are zero
+            const int lane = threadIdx.x & 31, col = blockIdx.x * 128 + 4 * lane;
+            for (int i = threadIdx.x >> 5; i < items[3 * item + 2]; i += TNW)
+                *reinterpret_cast<uint2*>(xd + (size_t)members[items[3 * item + 1] + i] * N + col) = make_uint2(0u, 0u);
+            return;
+        }
+    }
     __shared__ __align__(16) unsigned char smem_raw[gu_exact_smem<K2>()];
     __shared__ int rows_sh[E_TPM];
-    if (xdiv > 1) tgateup_exact<E_TPM, K2, CB>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh, own);
-    else tgateup_exact<2 * E_TPM, K2, CB>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh, own);
+    if (xdiv > 1) tgateup_exact<E_TPM, K2, CB>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh, own, own_up);
+    else tgateup_exact<2 * E_TPM, K2, CB>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh, own, own_up);
 }
 }  // namespace tf_exl3_prompt

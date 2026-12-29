@@ -31,7 +31,7 @@ pub const Step = struct {
     suh: []u16 = &.{},
     wts: []f32 = &.{},
     in: [6]u64 = undefined,
-    table: u64 = 0,
+    table: [2]u64 = .{ 0, 0 }, // gate's shares and up's
     y: u64 = 0,
     out: u64 = 0,
 
@@ -139,8 +139,10 @@ pub const Step = struct {
             self.in[i] = try self.rig.input(std.mem.sliceAsBytes(sent));
         }
         var table: [experts]i32 = undefined;
-        for (&table, 0..) |*v, e| v.* = tiles.entry(ref.fitq + 4, if (self.fault == .full) s.n / 128 else held(s.n / 128, e));
-        self.table = try self.rig.input(std.mem.sliceAsBytes(&table));
+        for (&self.table, [_]*const fn (usize, usize) usize{ held, ref.heldUp }) |*t, own| {
+            for (&table, 0..) |*v, e| v.* = tiles.entry(ref.fitq + 4, if (self.fault == .full) s.n / 128 else own(s.n / 128, e));
+            t.* = try self.rig.input(std.mem.sliceAsBytes(&table));
+        }
         self.in[4] = try self.rig.input(std.mem.sliceAsBytes(self.suh));
         self.in[5] = try self.rig.input(std.mem.sliceAsBytes(self.wts));
         self.y = try self.rig.scratch(pairs * s.n * 4);
@@ -155,7 +157,7 @@ pub const Step = struct {
         const sk: i32 = @intCast(self.sk);
         var args: cuda.Args = .{};
         if (self.side == .gate_up) {
-            inline for (.{ self.in[0], self.in[1], self.in[2], self.in[3], self.in[4], self.out, pairs, n, sk, @as(i32, experts), @as(f32, 0), @as(i32, 0), self.table, self.table, ref.unit(self.halves()) }) |v| args.add(v);
+            inline for (.{ self.in[0], self.in[1], self.in[2], self.in[3], self.in[4], self.out, pairs, n, sk, @as(i32, experts), @as(f32, 0), @as(i32, 0), self.table[0], self.table[1], ref.unit(self.halves()) }) |v| args.add(v);
             try cuda.launch.launch(try self.mod.function("tf_exl3_gateup_fitq"), .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(s.n / 128) }, .block = .{ .x = 32 } }, self.rig.s, &args);
         } else {
             inline for (.{ self.in[0], self.in[1], self.in[2], self.y, self.in[5], self.out, pairs, n, sk, @as(i32, experts), @as(i32, slots), @as(i32, 0), ref.unit(self.halves()) }) |v| args.add(v);
@@ -168,9 +170,9 @@ pub const Step = struct {
         return self.shape.rows * self.shape.n * @as(usize, if (self.side == .gate_up) slots else 1);
     }
 
-    /// The outputs expert `e` holds: its share of gate and up, all of down.
+    /// The outputs expert `e` holds: what its gate and up both do, all of down.
     fn share(self: *const Step, e: usize) usize {
-        return if (self.side == .gate_up) 128 * held(self.shape.n / 128, e) else self.shape.n;
+        return if (self.side == .gate_up) 128 * ref.heldBoth(self.shape.n / 128, e) else self.shape.n;
     }
 
     /// Pair p's split sums of matrix m, rotated and scaled, zero past the share; `mag`: the size of their terms.

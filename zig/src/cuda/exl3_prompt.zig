@@ -130,7 +130,7 @@ pub const Kernels = struct {
         const items = grouped.maxItems(pairs, count, row_tile);
         const gu = .{ sc.xg, sc.xu, l.gate, l.up, p.items, p.counts, p.members, l.svh_g, l.svh_u, l.suh_d, sc.xd, i(l.dims), i(l.width), i(if (l.shared_input) sc.slots else 1), l.limit, l.act_mode, skip_id };
         if (w.gu > fitq) {
-            try go(k.fitq.?[1], s, .{ l.width / 128, items, 1 }, 256, gu ++ .{l.gate_k2});
+            try go(k.fitq.?[1], s, .{ l.width / 128, items, 1 }, 256, gu ++ .{ l.gate_k2, l.up_k2 });
         } else if (l.codebook == .mul1) {
             try go(k.gateup_mul1.?, s, .{ l.width / 128, items, 1 }, 256, gu);
         } else if (built(w.gu)) {

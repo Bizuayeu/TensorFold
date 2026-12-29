@@ -31,4 +31,9 @@ test "FITQ 2.0: a value times the unit, then s_row, is weight() bit for bit; und
     const folded = (0 - s.centre32()) * (s.unit32() * 3.125);
     try t.expectEqual([2]u32{ 0xc12b4889, 0xc2f23b31 }, .{ bits(w), bits(128 * w * had) });
     try t.expectEqual([2]u32{ 0xc12b488a, 0xc2f23b33 }, .{ bits(folded), bits(128 * folded * had) });
+    // two inputs, 1 and 0.70703125, at s_row 0.25: FORMAT.md's `s_row * unit * sum`, and weights rounded one by one
+    const sum = (1.0 + 0.70703125) * (0 - s.centre32());
+    const each = codes.weight(s, 0, s.unit32(), 0.25);
+    try t.expectEqual(@as(u32, 0xbfbb2087), bits((sum * s.unit32()) * 0.25));
+    try t.expectEqual(@as(u32, 0xbfbb2086), bits(each + 0.70703125 * each));
 }

@@ -23,6 +23,16 @@ pub fn held(all: usize, e: usize) usize {
     return if (all > 1 and e % 2 == 1) all - 1 else all;
 }
 
+/// The same for an expert's up matrix: other experts fall short, so gate and up hold unequal shares in two of four.
+pub fn heldUp(all: usize, e: usize) usize {
+    return if (all > 1 and e % 4 >= 2) all - 1 else all;
+}
+
+/// The blocks both of an expert's gate and up hold.
+pub fn heldBoth(all: usize, e: usize) usize {
+    return @min(held(all, e), heldUp(all, e));
+}
+
 pub fn picks(rng: std.Random, out: []i32) void {
     for (0..out.len / slots) |r| {
         const first = rng.uintLessThan(usize, experts);
