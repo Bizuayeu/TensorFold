@@ -24,12 +24,12 @@ pub const Layer = struct {
     gate: u64, // int64 [E], one trellis pointer per expert
     up: u64,
     down: u64,
-    gate_k2: u64, // int32 [E], half-bits a value (2 * bits)
+    gate_k2: u64, // int32 [E], half-bits a value (2 * bits); FITQ: + 256 * the 128-blocks of `width` held of the expert
     up_k2: u64,
     down_k2: u64,
     suh_g: u64, // fp16 [E, D]
     suh_u: u64,
-    svh_g: u64, // fp16 [E, I]
+    svh_g: u64, // fp16 [E, I]; every svh is fp32 for FITQ's widths (exl3.fitq)
     svh_u: u64,
     suh_d: u64, // fp16 [E, I]
     svh_d: u64, // fp16 [E, D]
@@ -142,6 +142,14 @@ fn carve(base: u64, l: Layer, rows: usize, slots: usize, y_pair: usize) !Scratch
     return .{ .xg = xg, .xu = xu, .xd = xd, .z = z, .y = y, .ids = ids, .count = count, .members = members, .rows = rows, .slots = slots };
 }
 
+/// The FITQ widths the grouped kernel is built at, 2 * bits.
+pub const fitq_halves = [_]u32{ 4, 5, 8 };
+
+fn fitqIndex(k2: u32) !usize {
+    for (fitq_halves, 0..) |h, i| if (k2 == exl3.fitq + h) return i;
+    return error.UnsupportedExl3Width;
+}
+
 /// The loaded kernels.
 pub const Experts = struct {
     mod: Module,
@@ -150,6 +158,9 @@ pub const Experts = struct {
     grouped: [3]Function, // one per codebook
     gateup: Function,
     down_combine: Function,
+    fitq: [fitq_halves.len]Function = undefined, // FITQ 2.0's grouped products, a width each
+    fitq_gateup: Function = undefined, // and their two output steps
+    fitq_down: Function = undefined,
     wide: Function = undefined, // tf_exl3_grouped_wide_2: 32-member items by 64 columns, mul1
     k8_nt4: Function = undefined, // tf_exl3_grouped_mul1_k8_nt4: 4-bit mul1, 64 columns
     k8_nt2: Function = undefined, // tf_exl3_grouped_mul1_k8_nt2: 4-bit mul1, 32 columns
@@ -193,6 +204,9 @@ pub const Experts = struct {
         e.k8_nt2 = try e.mod.function("tf_exl3_grouped_mul1_k8_nt2");
         e.capped = try e.mod.function("tf_exl3_gateup_capped");
         e.down_combine = try e.mod.function("tf_exl3_down_combine");
+        inline for (&e.fitq, fitq_halves) |*f, h| f.* = try e.mod.function(std.fmt.comptimePrint("tf_exl3_grouped_fitq_{d}", .{h}));
+        e.fitq_gateup = try e.mod.function("tf_exl3_gateup_fitq");
+        e.fitq_down = try e.mod.function("tf_exl3_down_fitq");
         var dev: abi.Device = 0;
         try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
         var sms: c_int = 0;
@@ -252,6 +266,10 @@ pub const Experts = struct {
         const ucount = if (items) it.?.plan.counts else sc.count;
         const members = if (items) it.?.plan.members else sc.members;
         const maxm_a: i32 = if (items) i32d(tile) else i32d(rows);
+        const fitq = l.uniform_k2_gu > exl3.fitq;
+        if (fitq and (wide or l.act_mode != 0)) return error.TileNotBuilt;
+        const fitq_gu = if (fitq) try fitqIndex(l.uniform_k2_gu) else 0;
+        const fitq_d = if (fitq) try fitqIndex(l.uniform_k2_d) else 0;
         const proj = if (wide) e.wide else e.grouped[@backingInt(l.codebook)];
         const cols: usize = if (wide) 64 else 128;
         const std_a: i32 = if (items) 1 else 0;
@@ -287,7 +305,7 @@ pub const Experts = struct {
         r.add(i32d(l.experts));
 
         // Finish four gate/up splits in the original order within one block.
-        const fold: ?Function = if (!l.shared_input and items and !wide and l.codebook == .mul1 and g_sk == 4 and (d / 16) % 16 == 0) e.gateup_fold else null;
+        const fold: ?Function = if (!fitq and !l.shared_input and items and !wide and l.codebook == .mul1 and g_sk == 4 and (d / 16) % 16 == 0) e.gateup_fold else null;
         const fold_items: usize = @min(nx, @max(1, (6 << 20) / (tile * d * 2)));
         const ep_sk: usize = if (fold != null) 1 else g_sk;
         try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = if (l.shared_input) 1 else 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
@@ -295,7 +313,7 @@ pub const Experts = struct {
         const kw = prompt.widths(l);
         const narrow_k8 = !wide and l.codebook == .mul1 and e.sm_count >= high_sm_min;
         const gu_k8 = narrow_k8 and kw.gu == 8 and w % 64 == 0;
-        const gu_fn = if (gu_k8) e.k8_nt4 else proj;
+        const gu_fn = if (fitq) e.fitq[fitq_gu] else if (gu_k8) e.k8_nt4 else proj;
         const gu_cols: usize = if (gu_k8) 64 else cols;
         var g: launch_.Args = .{};
         g.add(sc.xg);
@@ -344,11 +362,11 @@ pub const Experts = struct {
                 try launch_.launch(f, .{ .grid = .{ .x = @intCast(n), .y = @intCast(w / 128), .z = 2 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &fa);
             }
         }
-        try launch_.launch(if (l.act_mode == 3) e.capped else e.gateup, .{ .grid = .{ .x = @intCast(p), .y = @intCast(w / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ep);
+        try launch_.launch(if (fitq) e.fitq_gateup else if (l.act_mode == 3) e.capped else e.gateup, .{ .grid = .{ .x = @intCast(p), .y = @intCast(w / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ep);
 
         const dn_k8_nt2 = narrow_k8 and kw.d == 8 and rows <= 2 and d % 32 == 0;
         const dn_k8_nt4 = !dn_k8_nt2 and narrow_k8 and kw.d == 8 and d % 64 == 0;
-        const dn_fn = if (dn_k8_nt2) e.k8_nt2 else if (dn_k8_nt4) e.k8_nt4 else proj;
+        const dn_fn = if (fitq) e.fitq[fitq_d] else if (dn_k8_nt2) e.k8_nt2 else if (dn_k8_nt4) e.k8_nt4 else proj;
         const dn_cols: usize = if (dn_k8_nt2) 32 else if (dn_k8_nt4) 64 else cols;
         var dn: launch_.Args = .{};
         dn.add(sc.xd);
@@ -373,7 +391,7 @@ pub const Experts = struct {
         dn.add(std_a);
         dn.add(skip_a);
         // Finish unweighted slot outputs directly when the down projection has one split.
-        const down_items: ?Function = if (items and !wide and l.codebook == .mul1 and d_sk == 1 and wts == 0) e.down_items else null;
+        const down_items: ?Function = if (!fitq and items and !wide and l.codebook == .mul1 and d_sk == 1 and wts == 0) e.down_items else null;
         if (down_items) |f| {
             dn.add(l.svh_d);
             dn.add(if (ey != 0) ey else sc.y);
@@ -393,7 +411,7 @@ pub const Experts = struct {
         cb.add(i32d(d_sk));
         cb.add(i32d(l.experts));
         cb.add(i32d(slots));
-        try launch_.launch(e.down_combine, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = @intCast(32 * slots), .y = 1, .z = 1 } }, s, &cb);
+        try launch_.launch(if (fitq) e.fitq_down else e.down_combine, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = @intCast(32 * slots), .y = 1, .z = 1 } }, s, &cb);
     }
 };
 

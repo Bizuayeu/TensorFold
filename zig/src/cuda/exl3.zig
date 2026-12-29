@@ -20,12 +20,21 @@ pub const DType = enum(i32) { f16 = 0, bf16 = 1, f32 = 2 };
 /// The three codebooks (exl3_format.zig's, numbered as the kernel's).
 pub const Codebook = enum(u3) { inst3 = 0, mcg = 1, mul1 = 2 };
 
+/// Added to 2 * bits in `halves`: a FITQ 2.0 width (exl3_decode.cuh's FITQ), its scales fp32 with the outputs' signs.
+pub const fitq = 64;
+pub const fitq2_tiles = @import("fitq2_tiles.zig");
+
+/// 32-bit words of a 16 x 16 tile.
+pub fn tileWords(halves: usize) usize {
+    return 4 * (if (halves > fitq) halves - fitq else halves);
+}
+
 /// One compiled kernel: 2 * bits halves, a codebook, and the warps one block runs.
 pub const Variant = struct { halves: u32, codebook: Codebook, warps: u32 };
 
 /// Every instantiation of exl3_linear.cu: every width (whole bits, the mul1 half steps), 2, 4 and 8 warps.
 pub const variants = blk: {
-    var vs: [90]Variant = undefined;
+    var vs: [99]Variant = undefined;
     var i: usize = 0;
     const counts = [_]u32{ 4, 8, 2 }; // 2 last: the 4- and 8-warp indices stay as they were
     for (counts) |warps| {
@@ -44,6 +53,10 @@ pub const variants = blk: {
             }
         }
     }
+    for (counts) |warps| for ([_]u32{ 8, 12, 16 }) |halves| { // FITQ: 4 bits, 6 bits and plain8
+        vs[i] = .{ .halves = fitq + halves, .codebook = .mul1, .warps = warps };
+        i += 1;
+    };
     break :blk vs;
 };
 
@@ -104,7 +117,7 @@ pub fn plan(k: usize, n: usize, blocks: usize, min_tiles: usize) struct { sk: u3
 
 /// Words between k tiles and 128-column blocks of one layout: strips [N/128, K/16, 8, W] or stored [K/16, N/16, W].
 pub fn strides(k: usize, n: usize, halves: usize, strips: bool) struct { k: usize, nb: usize } {
-    const words = halves * 4;
+    const words = tileWords(halves);
     return if (strips)
         .{ .k = 8 * words, .nb = (k / 16) * 8 * words }
     else
@@ -115,7 +128,7 @@ pub fn strides(k: usize, n: usize, halves: usize, strips: bool) struct { k: usiz
 pub const Weight = struct {
     trellis: u64, // u32 words, `stride_k` and `stride_nb` apart
     suh: u64, // fp16 [k]
-    svh: u64, // fp16 [n]
+    svh: u64, // fp16 [n]; fp32 for a FITQ width
     bias: u64 = 0, // fp16 [n], 0 when the layer has none
     k: u32,
     n: u32,
@@ -134,7 +147,7 @@ pub const Weight = struct {
         v.sk = 0; // a narrower view plans as its own shape
         v.wk = 0;
         v.trellis = w.trellis + @as(u64, from / 128) * w.stride_nb * 4;
-        v.svh = w.svh + @as(u64, from) * 2;
+        v.svh = w.svh + @as(u64, from) * @as(u64, if (w.halves > fitq) 4 else 2);
         if (w.bias != 0) v.bias = w.bias + @as(u64, from) * 2;
         return v;
     }
@@ -170,7 +183,7 @@ pub const Linear = struct {
     fns: [variants.len]Function,
     rot_in: Function,
     mpg: [mpg_variants.len]Function = undefined,
-    group: [2]Function = undefined, // tf_exl3_group_8_2_{4,8}: projection groups of 4-bit mul1 layers
+    group: [2][2]Function = undefined, // tf_exl3_group_{8,72}_2_{4,8}: projection groups of 4-bit mul1 and FITQ layers
     rot_group: Function = undefined,
     wc: [wc_variants.len]Function = undefined,
     /// 17-128 rows of 4- and 6-bit mul1 layers on linear_wc (false: the mid-M kernels; the same bits either way).
@@ -197,7 +210,7 @@ pub const Linear = struct {
             l.wc[i] = try l.mod.function(std.fmt.comptimePrint("tf_exl3_wc_{d}_{d}_{d}_{d}", .{ v.halves, v.mt, v.ks, @intFromBool(v.fold) }));
             try l.wc[i].allowDynamicShared(wcShared(v));
         }
-        l.group = .{ try l.mod.function("tf_exl3_group_8_2_4"), try l.mod.function("tf_exl3_group_8_2_8") };
+        inline for (&l.group, .{ "8", "72" }) |*g, k2| g.* = .{ try l.mod.function("tf_exl3_group_" ++ k2 ++ "_2_4"), try l.mod.function("tf_exl3_group_" ++ k2 ++ "_2_8") };
         l.rot_group = try l.mod.function("tf_exl3_rot_group");
         l.pdl = dependentLaunches(d); // sm_90 and newer; the kernels' waits compile to nothing below
         if (platform.c.getenv("TF_EXL3_PDL")) |v| l.pdl = !std.mem.eql(u8, std.mem.span(v), "0");
@@ -319,17 +332,17 @@ pub const Linear = struct {
         var ga: launch_.Args = .{};
         ga.add(g);
         const wk = planOf(ws[0]).wk;
-        try launch_.launch(l.group[if (wk == 4) 0 else 1], .{ .grid = .{ .x = @intCast(end), .y = 1, .z = 1 }, .block = .{ .x = wk * 32, .y = 1, .z = 1 }, .shared = sharedBytes(ws[0], m), .pdl = l.pdl }, s, &ga);
+        try launch_.launch(l.group[@intFromBool(ws[0].halves > fitq)][if (wk == 4) 0 else 1], .{ .grid = .{ .x = @intCast(end), .y = 1, .z = 1 }, .block = .{ .x = wk * 32, .y = 1, .z = 1 }, .shared = sharedBytes(ws[0], m), .pdl = l.pdl }, s, &ga);
     }
 };
 
-/// Members one group launch takes: 2 or 3 4-bit mul1 layers of one K and one warp count, at 1 to 16 rows.
+/// Members one group launch takes: 2 or 3 4-bit layers, all mul1 or all FITQ, of one K and warp count, at 1-16 rows.
 pub fn groupable(ws: []const Weight, m: usize) bool {
     if (ws.len < 2 or ws.len > 3 or m < 1 or m > 16) return false;
     const wk = planOf(ws[0]).wk;
     if (wk != 4 and wk != 8) return false;
     for (ws) |w| {
-        if (w.halves != 8 or w.codebook != .mul1 or w.k != ws[0].k or planOf(w).wk != wk) return false;
+        if ((w.halves != 8 and w.halves != fitq + 8) or w.halves != ws[0].halves or w.codebook != .mul1 or w.k != ws[0].k or planOf(w).wk != wk) return false;
         if (w.k % 128 != 0 or w.n % 128 != 0 or (w.k / 16) % (planOf(w).sk * wk) != 0) return false;
     }
     return true;
