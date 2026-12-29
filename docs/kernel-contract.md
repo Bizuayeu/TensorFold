@@ -684,6 +684,9 @@ projection group must equal its members alone, and the prompt kernels must equal
 filled with NaNs. Eleven controls: tiles in their stored word order (dense and experts), outputs without their signs
 (dense and both output steps) or their bias, weights read back under one folded scale, a width table one block short, an
 output step past its expert's share, and scales swapped in a group and between gate and up.
+The kernels take neither a record's unit nor its rotations, and trust the experts' tables. So `fitq2_tiles.admit`
+refuses a record with another unit than its width's, or a rotation other than 128, and `Side.entry` refuses a share past
+the expert's own tiles or the layer's width, both on the host (`fitq2_admit_test.zig`, `fitq2_tiles.zig`).
 
 HIP also checks EXL3's projections for decode rows (`exl3/exl3.hip`, CUDA's `exl3_block/linear.cu`): `tf_exl3_rot_in`
 (bf16 rows times suh, rotated by 128 and rounded to fp16) and `tf_exl3_linear` at 2, 3, 4, 5, 6 and 8 bits (mul1) on 4

@@ -24,7 +24,7 @@ pub const Layer = struct {
     gate: u64, // int64 [E], one trellis pointer per expert
     up: u64,
     down: u64,
-    gate_k2: u64, // int32 [E], half-bits a value (2 * bits); FITQ: + 256 * the 128-blocks of `width` held of the expert
+    gate_k2: u64, // int32 [E], half-bits a value (2 * bits); FITQ: fitq2_tiles.Side.entry's, with the expert's share
     up_k2: u64,
     down_k2: u64,
     suh_g: u64, // fp16 [E, D]

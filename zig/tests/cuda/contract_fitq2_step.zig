@@ -140,7 +140,8 @@ pub const Step = struct {
         }
         var table: [experts]i32 = undefined;
         for (&self.table, [_]*const fn (usize, usize) usize{ held, ref.heldUp }) |*t, own| {
-            for (&table, 0..) |*v, e| v.* = tiles.entry(ref.fitq + 4, if (self.fault == .full) s.n / 128 else own(s.n / 128, e));
+            const side: tiles.Side = .{ .halves = ref.fitq + 4, .blocks = s.n / 128, .across = 1 };
+            for (&table, 0..) |*v, e| v.* = try side.entry(16, 1 << 30, if (self.fault == .full) s.n / 128 else own(s.n / 128, e)); // no tiles are read
             t.* = try self.rig.input(std.mem.sliceAsBytes(&table));
         }
         self.in[4] = try self.rig.input(std.mem.sliceAsBytes(self.suh));

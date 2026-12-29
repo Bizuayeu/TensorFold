@@ -103,9 +103,13 @@ pub const Grouped = struct {
             tp[m][e] = try self.rig.input(std.mem.sliceAsBytes(self.mats[m][e].words));
         };
         var table: [2][experts]i32 = undefined;
-        for (&table, [_]*const fn (usize, usize) usize{ held, ref.heldUp }) |*t, own| for (t, 0..) |*v, e| {
-            v.* = tiles.entry(self.halves, own(blocks, e) - @as(usize, if (self.fault == .short and own(blocks, e) > 1) 1 else 0));
+        const side: tiles.Side = .{ .halves = self.halves, .blocks = blocks, .across = (if (self.side == .down) s.n else s.k) / 128 };
+        for (0..self.count_()) |m| for (0..experts) |e| {
+            const share = if (m == 1) ref.heldUp(blocks, e) else held(blocks, e);
+            table[m][e] = try side.entry(tp[m][e], self.mats[m][e].words.len * 4, share);
+            if (self.fault == .short and share > 1) table[m][e] -= 256;
         };
+        if (self.count_() == 1) table[1] = table[0];
         var ids: [experts]i32 = undefined;
         const members = try a.alloc(i32, experts * s.rows);
         defer a.free(members);
@@ -251,7 +255,8 @@ pub const Prompt = struct {
                 var m = try ref.Matrix.random(a, rng, code, if (i == 2) own else dims, if (i == 2) dims else own, true);
                 defer m.deinit(a);
                 p.* = try self.rig.input(std.mem.sliceAsBytes(m.words));
-                t.* = tiles.entry(code, blocks);
+                const side: tiles.Side = .{ .halves = code, .blocks = width / 128, .across = dims / 128 };
+                t.* = try side.entry(p.*, m.words.len * 4, blocks);
                 if (i < 2) @memset(all[e * n + own .. (e + 1) * n], 0); // past its share an expert's scales are zero
             }
             @field(self.l, tp) = try self.rig.input(std.mem.sliceAsBytes(&ptrs));
