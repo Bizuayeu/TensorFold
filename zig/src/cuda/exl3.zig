@@ -92,7 +92,7 @@ pub const Pick = union(enum) { wc: usize, mpg: usize, linear: usize };
 /// matmul's choice for m rows of `w` (null: no kernel for its width); a family's fixed plan keeps the linear.
 pub fn pick(w: Weight, m: usize, midm: bool, use_wc: bool, min_rows: usize) ?Pick {
     const p = planOf(w);
-    const idx = variantIndex(w.halves, w.codebook, p.wk) orelse return null;
+    const idx = (if (w.halves >= fitq and !w.admitted) null else variantIndex(w.halves, w.codebook, p.wk)) orelse return null;
     if (!midm or w.sk != 0) return .{ .linear = idx };
     if (use_wc) if (wcPick(w, m, p.sk, p.wk, min_rows)) |wi| return .{ .wc = wi };
     // 17-48 rows: 16-row groups; 49-128: 32-row groups, each group's tiles decoded once (linear.cu's dispatch)
@@ -138,6 +138,7 @@ pub const Weight = struct {
     stride_nb: u64,
     sk: u32 = 0, // the K splits and warps a program the family fixed for this shape; 0: plan()'s
     wk: u32 = 0,
+    admitted: bool = false, // a FITQ width's alone: fitq2_tiles.weight made it from its record
 
     /// Columns [from, from + n) as a view of the stored matrix: whole 128-column blocks, the parent's strides.
     pub fn columns(w: Weight, from: u32, n: u32) !Weight {
@@ -342,7 +343,7 @@ pub fn groupable(ws: []const Weight, m: usize) bool {
     const wk = planOf(ws[0]).wk;
     if (wk != 4 and wk != 8) return false;
     for (ws) |w| {
-        if ((w.halves != 8 and w.halves != fitq + 8) or w.halves != ws[0].halves or w.codebook != .mul1 or w.k != ws[0].k or planOf(w).wk != wk) return false;
+        if ((w.halves != 8 and !(w.halves == fitq + 8 and w.admitted)) or w.halves != ws[0].halves or w.codebook != .mul1 or w.k != ws[0].k or planOf(w).wk != wk) return false;
         if (w.k % 128 != 0 or w.n % 128 != 0 or (w.k / 16) % (planOf(w).sk * wk) != 0) return false;
     }
     return true;

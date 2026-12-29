@@ -30,9 +30,10 @@ const mixed_built: u32 = 1 << 4 | 1 << 6 | 1 << 8;
 fn builtMixed(mask: u32) bool {
     return mask != 0 and mask & ~mixed_built == 0;
 }
-/// FITQ's layers: 2 bits and 2.5, one input rotation for every gate and up, unclamped bf16 activations.
+/// FITQ's layers: checked tables, 2 bits and 2.5, one input rotation for gate and up, unclamped bf16 activations.
 fn fitqBuilt(l: ex.Layer, gu: u32, d: u32) bool {
-    return gu == fitq + 4 and d == fitq + 5 and l.shared_input and l.act_mode == 0 and !(l.limit > 0 and l.limit < std.math.inf(f32));
+    const checked = if (l.fitq) |t| t.fits(l, gu, d) else false;
+    return checked and gu == fitq + 4 and d == fitq + 5 and l.shared_input and l.act_mode == 0 and !(l.limit > 0 and l.limit < std.math.inf(f32));
 }
 pub fn eligible(l: ex.Layer) bool {
     const w = widths(l);
@@ -205,8 +206,11 @@ test "mul1 prompt eligibility admits uniform 4-bit and FITQ 2/2.5-bit layers and
     l.uniform_k2_d = fitq + 5;
     try std.testing.expect(!eligible(l));
     l.shared_input = true;
+    try std.testing.expect(!eligible(l)); // its tables unchecked
+    l.fitq = try ex.testTables(&l);
     try std.testing.expect(eligible(l));
     l.uniform_k2_d = fitq + 8;
+    l.fitq = try ex.testTables(&l);
     try std.testing.expect(!eligible(l));
     l.shared_input = false;
     l.uniform_k2_gu = 0;

@@ -6,6 +6,7 @@ const core = @import("core");
 const codes = core.fitq.v2.codes;
 const exl3 = cuda.exl3;
 pub const fitq = exl3.fitq;
+const Record = std.meta.Elem(@FieldType(core.fitq.v2.Head, "records"));
 pub const rotate = core.exl3_format.rotate;
 pub const root = @sqrt(128.0);
 
@@ -48,6 +49,18 @@ fn codeOf(halves: u32) codes.Code {
         12 => .fq6,
         else => unreachable,
     };
+}
+
+/// The reader's record of a K x N matrix at `halves`, as a pack the kernels take gives it.
+pub fn record(halves: u32, k: usize, n: usize) Record {
+    const plain = halves == fitq + 16;
+    var r: Record = .{ .name = "w", .kind = if (plain) .plain8 else .@"packed", .layer = 0, .role = "core", .rank = 2, .shape = @splat(1), .rot_in = 128, .rot_out = if (plain) 1 else 128 };
+    r.shape[0], r.shape[1] = .{ n, k };
+    if (!plain) {
+        r.code2 = codeOf(halves);
+        r.unit = codeOf(halves).spec().unit32();
+    }
+    return r;
 }
 
 /// A K x N matrix: its words as the kernels read them (`paired`: false plants the stored order), and its values.

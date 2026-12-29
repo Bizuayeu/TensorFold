@@ -45,6 +45,22 @@ pub fn admit(r: anytype) !u32 {
     return halves;
 }
 
+/// A dense weight's parts on the device: `r`'s own, or a rank's whole blocks of them, K-major tiles in paired words.
+pub const Parts = struct { trellis: u64, bytes: u64, suh: u64, svh: u64, bias: u64 = 0, k: usize, n: usize };
+
+/// The dense weight of record `r`; Linear launches no FITQ width but from here (Weight.admitted).
+pub fn weight(r: anytype, p: Parts) !exl3.Weight {
+    const halves = try admit(r);
+    if (exl3.variantIndex(halves, .mul1, 4) == null) return error.UnsupportedExl3Width;
+    if (p.k == 0 or p.n == 0 or p.k % block != 0 or p.n % block != 0 or p.k > r.shape[1] or p.n > r.shape[0]) return error.Exl3Shape;
+    if (p.trellis == 0 or p.k / 16 * (p.n / 16) * exl3.tileWords(halves) * 4 > p.bytes) return error.BadTrellis;
+    const st = exl3.strides(p.k, p.n, halves, false);
+    return .{ .trellis = p.trellis, .suh = p.suh, .svh = p.svh, .bias = p.bias, .k = @intCast(p.k), .n = @intCast(p.n), .halves = halves, .codebook = .mul1, .stride_k = st.k, .stride_nb = st.nb, .admitted = true };
+}
+
+/// One expert's own tiles on the device, and the 128-blocks it holds of the split axis.
+pub const Share = struct { ptr: u64, bytes: u64, held: usize };
+
 /// One side of a layer's experts (gate, up or down), as its kernel launches it for all of them.
 pub const Side = struct {
     halves: u32,
@@ -63,7 +79,65 @@ pub const Side = struct {
         if (try std.math.mul(u64, held, block_bytes) > bytes) return error.BadExperts;
         return @intCast(s.halves | held << 8);
     }
+
+    /// Every expert's entry into `out`, each expert's record admitted at this side's width.
+    pub fn table(s: Side, records: anytype, shares: []const Share, out: []i32) !Table {
+        if (shares.len == 0 or records.len != shares.len or out.len != shares.len) return error.BadExperts;
+        for (records, shares, out) |r, x, *v| {
+            if (try admit(r) != s.halves) return error.UnsupportedExl3Width;
+            v.* = try s.entry(x.ptr, x.bytes, x.held);
+        }
+        return .{ .side = s, .experts = shares.len };
+    }
 };
+
+/// A side's checked tables, and where the loader put them on the device.
+pub const Table = struct {
+    side: Side,
+    experts: usize,
+    ptrs: u64 = 0, // u64 [experts], the shares' addresses
+    entries: u64 = 0, // i32 [experts], the width table
+
+    pub fn at(t: Table, ptrs: u64, entries: u64) Table {
+        return .{ .side = t.side, .experts = t.experts, .ptrs = ptrs, .entries = entries };
+    }
+
+    fn fits(t: Table, l: anytype, halves: u32, ptrs: u64, entries: u64) bool {
+        return t.side.halves == halves and t.side.blocks * block == l.width and t.side.across * block == l.dims and
+            t.experts == l.experts and ptrs != 0 and t.ptrs == ptrs and entries != 0 and t.entries == entries;
+    }
+};
+
+/// A layer's checked tables; the experts launch no FITQ layer whose own shapes, widths and addresses are not these.
+pub const Tables = struct {
+    gate: Table,
+    up: Table,
+    down: Table,
+
+    pub fn fits(t: Tables, l: anytype, gu: u32, d: u32) bool {
+        return t.gate.fits(l, gu, l.gate, l.gate_k2) and t.up.fits(l, gu, l.up, l.up_k2) and t.down.fits(l, d, l.down, l.down_k2);
+    }
+};
+
+/// A record as core's reader gives it, for the cuda module's own tests.
+pub fn testRecord(halves: u32, k: usize, n: usize) struct { kind: enum { @"packed", plain8 }, code2: ?enum { fq2, fq2p5, fq3, fq4, fq6 }, rank: u8, shape: [2]usize, unit: f64, rot_in: usize, rot_out: usize } {
+    const plain = halves == exl3.fitq + 16;
+    return .{
+        .kind = if (plain) .plain8 else .@"packed",
+        .code2 = switch (halves -% exl3.fitq) {
+            4 => .fq2,
+            5 => .fq2p5,
+            8 => .fq4,
+            12 => .fq6,
+            else => null,
+        },
+        .rank = 2,
+        .shape = .{ n, k },
+        .unit = if (plain) 0 else unit(halves) orelse 0,
+        .rot_in = block,
+        .rot_out = if (plain) 1 else block,
+    };
+}
 
 test "FITQ 2.0 experts: the largest share an expert's tiles hold is taken, and one block more is refused" {
     for ([_]u32{ 4, 5, 8 }) |h| {
@@ -81,6 +155,34 @@ test "FITQ 2.0 experts: the largest share an expert's tiles hold is taken, and o
     }
     for ([_]u32{ 0, 4, exl3.fitq, exl3.fitq + 6, exl3.fitq + 12, exl3.fitq + 16 }) |h|
         try std.testing.expectError(error.UnsupportedExl3Width, (Side{ .halves = h, .blocks = 12, .across = 48 }).entry(4096, 1 << 40, 1));
+}
+
+test "FITQ 2.0 dense weights: from an admitted record alone, and no other FITQ weight is launched" {
+    const h = exl3.fitq + 8;
+    var r = testRecord(h, 512, 256);
+    var p: Parts = .{ .trellis = 4096, .bytes = 512 * 256 / 2, .suh = 0, .svh = 0, .k = 512, .n = 256 };
+    var w = try weight(&r, p);
+    try std.testing.expect(exl3.pick(w, 1, true, true, 17) != null);
+    try std.testing.expect(exl3.pick(try w.columns(128, 128), 1, true, true, 17) != null);
+    try std.testing.expect(exl3.groupable(&.{ w, w }, 1));
+    w.admitted = false; // a descriptor put together by hand
+    try std.testing.expectEqual(null, exl3.pick(w, 1, true, true, 17));
+    try std.testing.expect(!exl3.groupable(&.{ w, w }, 1));
+    const lin: exl3.Linear = undefined;
+    try std.testing.expectError(error.UnsupportedExl3Width, lin.matmul(undefined, w, 0, .bf16, 1, 0, .bf16, 0, 0, 0));
+    p.bytes -= 1;
+    try std.testing.expectError(error.BadTrellis, weight(&r, p));
+    p.bytes += 1;
+    p.n = 384;
+    try std.testing.expectError(error.Exl3Shape, weight(&r, p));
+    p.n = 256;
+    r.unit = 0.125;
+    try std.testing.expectError(error.UnsupportedFitqUnit, weight(&r, p));
+    r = testRecord(h, 512, 256);
+    r.rot_out = 64;
+    try std.testing.expectError(error.UnsupportedFitqRotation, weight(&r, p));
+    const narrow = testRecord(exl3.fitq + 4, 512, 256); // the experts' width, which has no dense kernel
+    try std.testing.expectError(error.UnsupportedExl3Width, weight(&narrow, p));
 }
 
 test "FITQ 2.0 tiles: a ring's halves and the fine bits' halves lie word by word side by side" {

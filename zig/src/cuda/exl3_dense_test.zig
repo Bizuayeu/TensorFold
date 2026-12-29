@@ -58,7 +58,9 @@ test "groupable: two or three 4-bit layers of one format, K and one warp count, 
     try std.testing.expect(!exl3.groupable(&.{ weight(5120, 12288, 8), weight(5120, 1024, 8) }, 8)); // 8 warps and 4
     try std.testing.expect(!exl3.groupable(&.{ gate, weight(5120, 17408, 12) }, 8)); // 6-bit
     try std.testing.expect(!exl3.groupable(&.{ gate, weight(6144, 17408, 8) }, 8)); // another K
-    const fitq = weight(5120, 17408, exl3.fitq + 8); // FITQ's 4 bits: a group of its own
+    var fitq = weight(5120, 17408, exl3.fitq + 8); // FITQ's 4 bits: a group of its own
+    try std.testing.expect(!exl3.groupable(&.{ fitq, fitq }, 3)); // made by hand
+    fitq.admitted = true;
     try std.testing.expect(exl3.groupable(&.{ fitq, fitq }, 3));
     try std.testing.expect(!exl3.groupable(&.{ gate, fitq }, 3));
 }

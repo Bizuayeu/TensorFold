@@ -150,7 +150,6 @@ pub const Dense = struct {
         self.shape = s;
         var prng = std.Random.DefaultPrng.init(seed);
         const rng = prng.random();
-        const st = exl3.strides(s.k, s.n, self.halves, false);
         const plain = self.halves == ref.fitq + 16;
         self.rows = try a.alloc(f32, self.members() * s.n);
         self.svh = try a.alloc(f32, self.rows.len);
@@ -176,7 +175,7 @@ pub const Dense = struct {
         for (self.mats[0..self.members()], 0..) |*m, i| {
             m.* = try ref.Matrix.random(a, rng, self.halves, s.k, s.n, self.fault != .unpaired);
             const from = if (self.fault == .swapped) 0 else i;
-            self.ws[i] = .{ .trellis = try self.rig.input(std.mem.sliceAsBytes(m.words)), .suh = try self.rig.input(std.mem.sliceAsBytes(suh)), .svh = try self.rig.input(std.mem.sliceAsBytes(sent[from * s.n ..][0..s.n])), .bias = if (s.rows == 1 or self.fault == .unbiased) 0 else bias + i * s.n * 2, .k = @intCast(s.k), .n = @intCast(s.n), .halves = self.halves, .codebook = .mul1, .stride_k = st.k, .stride_nb = st.nb };
+            self.ws[i] = try exl3.fitq2_tiles.weight(&ref.record(self.halves, s.k, s.n), .{ .trellis = try self.rig.input(std.mem.sliceAsBytes(m.words)), .bytes = m.words.len * 4, .suh = try self.rig.input(std.mem.sliceAsBytes(suh)), .svh = try self.rig.input(std.mem.sliceAsBytes(sent[from * s.n ..][0..s.n])), .bias = if (s.rows == 1 or self.fault == .unbiased) 0 else bias + i * s.n * 2, .k = s.k, .n = s.n });
             if (s.rows == 2 and !self.group) {
                 self.ws[i].sk = 1;
                 self.ws[i].wk = 2;
