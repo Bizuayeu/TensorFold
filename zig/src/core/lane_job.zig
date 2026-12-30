@@ -44,6 +44,7 @@ pub const Job = struct {
     scoped: ?*@import("handover_stores.zig").Slot = null, // #2349: its handover scope's store, held while it runs
     handover_refused: bool = false, // #2349: its handed-over state failed to restore; nothing of a fresh prefill goes out
     fork_mark: bool = false,
+    fork: pc.forks.Mark = .{}, // admitted learned fork mark and key, applied when this job saves
     marks: []const u32 = &.{}, // where the pass keeps states (gpa-owned)
     frame: u32 = 0, // exact family frame, before its compact cache-word hash
     key: []u32 = &.{}, // the request's cache key with its image frame in the first word (gpa-owned); empty: its own
@@ -136,6 +137,7 @@ pub const Job = struct {
     }
 
     fn keepAt(ptr: *anyopaque, s: *lanes.Stream, at: u32, cancelled: bool) void {
+        if (s.external_splice.active()) return;
         const job: *Job = @ptrCast(@alignCast(ptr));
         job.reached = @max(job.reached, at); // a request waiting for this cut goes on, whether the store keeps it or not
         job.reported(); // before a keep can evict the entry the pass restored
@@ -165,6 +167,7 @@ pub const Job = struct {
 
     /// The warm pass's keep of `s`'s state at `at`, kept as remote when it stands on a remote prefix.
     pub fn keep(job: *Job, s: *lanes.Stream, at: u32) void {
+        if (s.external_splice.active()) return;
         const store = job.host.cache orelse return;
         if (s.reuse.remote and !s.reuse_failed and !job.host.handoff.keep_remote) return; // TF_PREFILL_KEEP=0
         store.keep_remote = s.reuse.remote and !s.reuse_failed; // on another machine's prefix (a refused copy prefilled here)

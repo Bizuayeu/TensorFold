@@ -123,7 +123,7 @@ pub fn pinReplyHistory(store: *const pc.Store, entry: *const pc.Entry, history: 
 /// Save exact reply-end state on clean finish after speculative rollback settles and before slot release.
 pub fn keepReply(h: *LaneHost, s: *lanes.Stream) void {
     if (!h.keep_reply or !s.finished or (s.reason != .stop and s.reason != .length)) return;
-    if (s.memory_active or s.promptOnly() or s.untaught or s.emitted().len == 0) return;
+    if (s.memory_active or s.external_splice.active() or s.promptOnly() or s.untaught or s.emitted().len == 0) return;
     const job = findJob(h, s) orelse return;
     job.reported();
     const store = job.promptStore() orelse return;
@@ -147,6 +147,12 @@ pub fn keepReply(h: *LaneHost, s: *lanes.Stream) void {
     defer {
         store.salt, store.request_gen, store.keep_spliced = .{ prev_salt, prev_gen, prev_spliced };
     }
+    var guard: @import("lane_cache_queue.zig").ReplyGuard = undefined;
+    if (job.request.scope == 0) guard.install(job, stands) catch |err| {
+        _ = store.fail(stands, err);
+        return;
+    };
+    defer if (job.request.scope == 0) guard.deinit(h);
     const born = job.request.bornLen();
     const target: u32 = if (s.history_len == 0) 0 else if (s.history_len == prompt_len and store.rules.lookahead > 0) prompt_len -| store.rules.lookahead else s.history_len;
     const pin = (if (target > 0 and target < stands) findHistory(store, keyed, target, job.request.chunks, spans, job.request.images, job.frame, stands) else null) orelse

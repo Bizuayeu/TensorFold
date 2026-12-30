@@ -50,7 +50,7 @@ const usage_line = "usage: tensorfold serve [-h] [--config FILE.toml] [--early-h
     " [--short-reply-ratio R] [--short-reply-chars-per-s CPS]" ++
     " [--register-redraw-st ST] [--register-redraw-high PERCENT] [--register-high-hz HZ]" ++
     " [--compact-at COMPACT_AT] [--compact-keep COMPACT_KEEP]" ++
-    " [--compact-memory COMPACT_MEMORY] [--slide] [--slide-graph SLIDE_GRAPH] [--slide-drift-gate] [--slide-forget] [--parallel PARALLEL]" ++
+    " [--compact-memory COMPACT_MEMORY] [--precog-dir DIR] [--slide] [--slide-graph SLIDE_GRAPH] [--slide-drift-gate] [--slide-forget] [--parallel PARALLEL]" ++
     " [--cortheon] [--execution-witness] [--usage-spec] [--myelin] [--myelin-cache-dir DIR] [--myelin-no-cache] [--myelin-day0] [--allow-myelin-install]" ++
     " [--no-pull] [--no-update-check] [--backend {auto,mlx,cuda}] [--device DEVICE]" ++
     " [--segments SEGMENTS] model\n";
@@ -359,7 +359,7 @@ fn serveModel(init: std.process.Init, gpa: std.mem.Allocator, argv: []const [:0]
         if (args.listen_fd == null and args.check_request == null and up.engine.engine.myelinApi() != null)
             myelin_contributions.firstRun(init, args.confidential);
     }
-    fit_forget.announce(a, .{ .served = served, .model_type = model_type, .backend = backend, .sizing = sizing, .context = args.context, .info = info, .sampling = default_sampling, .eos = up.text.eos.len });
+    fit_forget.announce(a, .{ .served = served, .model_type = model_type, .backend = backend, .sizing = sizing, .context = args.context, .info = info, .sampling = default_sampling, .eos = up.text.eos.len, .no_drafts = args.no_drafts });
     return serve.run(gpa, io, args, .{
         .engine = up.engine.engine,
         .stop = .{ .ctx = &closer, .close = Closer.close, .halt = Closer.halt },

@@ -1819,6 +1819,11 @@ TFQ6's A16 decode rows (`tfq6_rows.cuh`, `tf_tfq6_decode_a16_rows_r3` to `_r12`)
 Each row must equal its own one-row `tf_tfq6_decode_a16` launch byte for byte: `tf-cuda-test tfq6-rows-contract` runs
 gates 1-4 at rates 8 and 10, with main's row-count split as the planted control, red at `shapes`.
 `tfq6_rows_records.zig` holds nvcc 13.0's usage on all five SMs; nvcc 13.3 compiles the same registers and shared bytes.
+The same command holds the 6-bit A8 projection (`tfq6_project.cuh`, `tf_tfq6_project_a8_m1` to `_m8`) to its rows'
+one-row `tf_tfq6_decode_a8_r12` launches, with columns summed in two slices as its control; later compilers are pending.
+A 128-column block's int8 dot is exact in int32 and enters the FP32 sum as one term, so gate 4 replays the sum over
+blocks, each at its own scale. FP16 and BF16 replays must miss by over 100x, and a control that puts the host's BF16
+replay in place of the kernel's outputs goes red at `sums`.
 
 Group-limited routing for a few rows (`moe_glue.cu`, `tf_moe_topk_sigmoid_score_groups_row`) gives each row a block,
 an expert a thread, where the warp form gives a row one warp. `cuda.moe_glue` keeps the warp form as default and takes

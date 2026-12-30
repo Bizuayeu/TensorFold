@@ -32,6 +32,7 @@ pub const Config = struct {
     exl3_mul1: bool = false, // all-mul1 projections, kept separate from the routed-only mcg checkpoints
     fitq: bool = false, // FITQ 2.0 on the EXL3 kernels: exl3 and exl3_mul1 are set too
     exl3: bool = false, // EXL3 routed experts; mul1 additionally stores non-expert projections packed
+    oproj: bool = false, // o_proj from cuda_oproj.zig's shards beside the checkpoint
     tfq_align: bool = false, // 128-aligned TP splits on dense/moe/shared/vocab for TFQ3/TFQ4/TFQ5 checkpoints
     eps: f32 = 1e-5,
     dense_layers: u32 = 3,

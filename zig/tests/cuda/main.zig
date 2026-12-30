@@ -348,6 +348,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "tfq6-a8-staged")) return @import("tfq6_a8_staged_tests.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie-tfq6-a8-tile")) return @import("ernie_tfq6_tile.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "tfq6-rows-contract")) return @import("contract_tfq6_rows.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "tfq6-project")) return @import("tfq6_project_tests.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "tfq6-expert-rows")) return @import("contract_tfq6_expert_rows.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-hca-lists")) return @import("contract_ernie5_5_hca_lists.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-draw")) return @import("contract_ernie5_5_draw.zig").run(gpu);
@@ -519,6 +520,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "ricursive-tp2-draft-contract")) return @import("contract_ricursive_tp2_draft.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "nemochonk-tp-contract")) return @import("contract_nemochonk_tp.zig").run(gpu, rest);
     if (std.mem.eql(u8, cmd, "nemochonk-dsa-topk-contract")) return @import("contract_nemochonk_dsa_topk.zig").run(gpu, rest);
+    if (std.mem.eql(u8, cmd, "nemochonk-head-screen-contract")) return @import("contract_nemochonk_head_screen.zig").run(gpu, rest);
     if (std.mem.eql(u8, cmd, "idol-contract")) return @import("contract_idol.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "uocr-contract")) return @import("contract_uocr.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "uocr-decode")) return @import("uocr_decode.zig").run(gpu, rest);

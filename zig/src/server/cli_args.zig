@@ -4,6 +4,7 @@ const api = @import("engine_api");
 
 pub const Args = struct {
     early_health: bool = false,
+    oom_score_adj: ?i16 = null,
     remote_prefill: api.LaneHost.Remote.Flags = .{}, // --prefill-from and --mcdma-link
     admission: @import("request_admission.zig").Limits = .{},
     connections: @import("connection_cli.zig").Args = .{},
@@ -102,6 +103,7 @@ pub const Args = struct {
     compact_memory: ?[]const u8 = null,
     media_jobs_dir: ?[]const u8 = null,
     session_dir: ?[]const u8 = null, // --session-dir: session snapshots, receipts and key live here; off without it
+    precog_dir: ?[]const u8 = null, // --precog-dir: directory for request-local PCKV splice/capture
     workspace: ?[]const u8 = null,
     workspace_state: ?[]const u8 = null,
     drafter: ?[]const u8 = null,

@@ -4,6 +4,99 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- hy4_flash(metal): read recent per-token keys during decode and verify (#12277). Thanks to @ajensenwaud.
+
+- dsv41: execution witness at one rank on CUDA, with --confidential (Refs #10687) (#10935). Thanks to @kotevcode.
+
+- XPU Qwen3.8-27B: the drafter keeps its prompt window, and two bit-equal kernels pay for it (#7599). Thanks to @Mirrdhyn.
+
+- fsr: support direct checkpoint reads on Linux and Android (#12695). Thanks to @ThinkOffApp.
+
+- Metal FP4/MXFP4: use bit-exact bit-plane nibble decode in shared `fp4_e8m0.h` and `mxfp4_experts.h` across Kimi K3, DeepSeek-V4.1, NemoChonk, Drama 3, and Ricursive (#12506).
+
+- Inkling 2 Metal: reuse ordered depth attention for straight 2–16-row verification through 64K (#12341). Thanks to @plotarmordev.
+
+- Inkling 2 Metal: spread one-row gate ranks over two SIMD groups (#12340). Thanks to @plotarmordev.
+
+- Core config parsers: adopt shared config_fields helpers across gemma4, kolibri1, muse_spark, and qwen3_5 (#12684). Thanks to @lxman.
+
+- Serving pins: approve verified Inkling 2 Metal file hashes for #12340 and #12341 (#12699).
+
+- NemoChonk Metal: exclude named cache keys from anonymous idle prefix reuse and clear written cold-reclaim tails after eviction or cancellation (fixes #10742).
+
+- Flash Next Metal: add opt-in request-local PCKV v1 BF16 state splice and capture seam with path validation, cache isolation, and Windows guards (#12032). Thanks to @b-ostrov.
+
+- server: count `usage.completion_tokens_details.reasoning_tokens` from generated `to=self` message bodies for recipient replies (#12663). Thanks to @amir-ag.
+
+- Hy4 Flash: add tests covering image resume, shared prefixes, and placeholder guards (#12490). Thanks to @jishnuvenugopal.
+
+- ERNIE 5.5 CUDA: wire HCA row tests into the CUDA host gate and cover edge row strides (#12489). Thanks to @jishnuvenugopal.
+
+- **DeepSeek-V4.1 CUDA EXL3 uniform kernels:** Specialize uniform 2-bit `(4,4)` and 3-bit `(6,6)` `x3ld`/`x3pf`/`x3ld_epi` kernels (#12494).
+
+- **HIP `gfx12` NVFP4 WMMA & BF16 prefill:** Add lossless `gfx12` ModelOpt NVFP4 W4A16 WMMA and BF16 prefill kernels (#12447).
+
+- **GLM CUDA TFQ v6 `o_proj`:** Load GLM `o_proj` from TFQ v6 shards beside the checkpoint (#12376).
+
+- Muse Glimmer CUDA: batch two NVFP4 streams' DFlash-2 drafting into one 32-row pass and add NVFP4 window costs (#12523).
+
+- ERNIE 5.5 CUDA: at TP=2, a sampled verify window's head now runs on each rank's half of the vocabulary and gathers the FP32 logits in vocabulary order, with byte-identical logits and tokens; `TF_ERNIE55_HEAD_HALVES=0` on either rank now keeps the whole head on both (#12321). Thanks to @Bizuayeu.
+
+- muse_glimmer(cuda): group NVFP4 decode projections by K slices and fuse split-K up to 32 rows (#12503). Thanks to @kelchm.
+
+- **Liquid CUDA shared launch wrappers:** Share common CUDA launch wrappers across `lfm2_moe` and `lfm3` preserving exact kernel ABI and grids (#12464).
+
+- ernie5_5(tests): cover 8,320-wide 1M-position HCA list stride in one-launch contract (#12476).
+
+- NemoChonk CUDA: add a 0-ULP certified 4-bit shadow proxy LM head for greedy decode and `min_p` sampling without full-vocab logit materialization (#12116). Thanks to @tjm8874.
+- Ling Metal: add 2.5 bpw EXL3 NAX and FITQ 2.0 routed MoE runtime (#12052). Thanks to @cantkow.
+
+- Muse Glimmer Metal: add bit-exact GQA=16 multi-row KV-sharing split-K attention kernels for long-context tree verification and linear decode (#12456). Thanks to @mrv777.
+
+- Muse Glimmer Metal: compress DFlash-2 drafter KV in prompt-cache snapshots with lossless ExpPack (#12529). Thanks to @RahSwe.
+
+- **Metal shared `kv_cache` layout, buffer-set, and residency helpers**: unify KV layout, buffer-set rollback, and residency registration across 9 Metal model families (#12420).
+
+- docs: add a six-stream Muse Glimmer Metal serve config (#12674). Thanks to @RahSwe.
+
+- Qwen CUDA vision: support FITQ plain8 weights and pos_embed (#12589). Thanks to @discochuck.
+
+- Prompt cache & Muse Glimmer Metal: retain learned forks ahead of optional shared marks under cache pressure (#12515).
+
+- Tools (`bench_trace_compare`): reject trace TTFT and completion latencies that precede request dispatch (`#12662`).
+
+- Tools (`bench_startup_gate`): treat ambiguous or malformed boot traces as unmeasured in the startup gate (`#12661`).
+
+- Tools (`bench_profile_speed`): reject solo profile token counts exceeding `max_tokens` or disagreeing across matched repetitions (`#12660`).
+
+- Tools (`compare_cache_pool`): verify each cache-pool reply phase matches its expected server label (`#12659`).
+
+- Tools (`bench_image_session`): refuse `--out` paths aliasing `--image` across same path, symlinks, and hardlinks (`#12658`).
+
+- Hold idle buffer reclaim and weight release until pending SSD/NVMe restore-point and eviction-spill writes drain (#11860)
+
+- boot progress: cover delayed shards, linearizations and terminal counters (#12651). Thanks to @jishnuvenugopal.
+
+- inkling2: test scratch liveness across alignments and recorded intervals (#12650). Thanks to @jishnuvenugopal.
+
+- DeepSeek-V4.1 Metal: accept bounded inline videos through the image tower (#12621). Thanks to @basnijholt.
+
+- hy4_flash: test snapshot reuse, cancellation cleanup and recording-Metal ownership (#12491). Thanks to @jishnuvenugopal.
+
+- fitq2(metal): cover dispatch extents, aliases and inactive bindings (#12488). Thanks to @jishnuvenugopal.
+
+- DeepSeek-V4.1 Metal: support structured output and forced tool calls (#12620). Thanks to @basnijholt.
+
+- lanes: let a sampled stream's stalled drafts start again (#12472). Thanks to @Bizuayeu.
+
+- Core: preserve waiting prefixes and reservations when saving a clean reply (#12344). Thanks to @plotarmordev.
+
+- CLI and server: opt-in Linux `oom_score_adj` setting via `--oom-score-adj` and `TF_OOM_SCORE_ADJ` (`-1000..1000`), with strict validation and safe non-Linux no-op (#11028).
+
+- Handle missing DSML string attributes in complete and streaming tool replies (#12571). Thanks to @volfco.
+
+- Join the keepalive test server on early failure (#12576). Thanks to @volfco.
+
 - Qwen4 CUDA: skip redundant verify backup copy and prefault DFlash2 codebooks (#12590). Thanks to @discochuck.
 
 - Inkling 2 Metal: isolate SIMD top-eight selection in the split router (#12342). Thanks to @plotarmordev.
