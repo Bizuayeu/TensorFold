@@ -298,3 +298,26 @@ test "GLM-5.4: a plan carries each looped layer's second keys, 127 rows of them,
     try t.expectEqual(back.parts[back.count - 2], split.small.parts[split.small.count - 2]);
     try t.expectEqual(back.len, split.small.len + split.latent.len);
 }
+
+test "resident slots: a layer without index keys of its own claims no other part, wherever its empty key cache points" {
+    var d = Fake.driver();
+    var layers: [4]weights.Layer = undefined;
+    for (&layers) |*l| l.mixer = .{ .mla = undefined };
+    var w: weights.Weights = undefined;
+    w.config = .{ .layers = 4, .rope = 64, .kpool = 1, .dsa = true, .shares = 3, .kv_ranks = true, .loop = .{ .prelude = 1, .body = 2, .coda = 1 } };
+    w.config.shared.set(3);
+    w.share = try shard.Share.of(&w.config, 0, 3);
+    w.layers = &layers;
+    var st = try state.State.init(t.allocator, &d, &w, 4096);
+    defer st.deinit();
+    const k = &st.loop.?;
+    k.end = 2300;
+    const kept = try layout.Plan.resident(&st, &w.config, 2048, null, 0);
+    k.hold(2048);
+    try t.expectEqual(@as(usize, 0), st.caches[3].pk_rows);
+    st.caches[3].pk = try k.at(0, st.caches[1].lc); // the arena hands an empty field the address of what comes next
+    const back = try layout.Plan.residentFor(&st, &w.config, 2048, null, 0, st.cur);
+    try t.expectEqual(kept.small.len, back.small.len);
+    try t.expectEqual(kept.latent.len, back.latent.len);
+    for (back.latent.parts[0..back.latent.count]) |part| try t.expect(part.live != st.caches[3].pk);
+}

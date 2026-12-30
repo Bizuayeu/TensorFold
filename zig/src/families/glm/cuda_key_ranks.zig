@@ -19,7 +19,7 @@ pub fn apart(c: *const config.Config) bool {
 }
 
 /// Of positions [0, n), how many are rank `rank`'s.
-fn owned(n: usize, rank: usize, world: usize) usize {
+pub fn owned(n: usize, rank: usize, world: usize) usize {
     return (n + world - 1 - rank) / world;
 }
 

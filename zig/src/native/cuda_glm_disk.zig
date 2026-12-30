@@ -177,10 +177,11 @@ fn probe(a: Allocator, io: std.Io, backend: lanes.backend.Backend, e: *Engine) !
     return .{ .hash = std.hash.Wyhash.hash(0x676c6d, bytes), .rate = @as(f64, @floatFromInt(toks.len)) / (@as(f64, @floatFromInt(@max(ns, 1))) / 1e9) };
 }
 
-/// What --learn-conversations refuses before it reads a rank: TF_KV_SHARE, and more ranks than `prefix_buf` holds.
+/// What --learn-conversations refuses before it reads a rank: TF_KV_SHARE, TF_GLM_KV_RANKS, or too many ranks.
 fn refusal(e: *const Engine) !void {
     // TF_KV_SHARE leaves a kept state's prefix pages in the pool's prompt cache, outside the lease the image reads
     if (e.share_pages) return error.KvShareWithLearnConversations;
+    if (e.c.kv_ranks) return error.KvRanksWithLearnConversations; // rank 0's rows stand for every rank's in an image
     if (e.share.world > prefix_buf.len) return error.TooManyRanks;
 }
 
@@ -219,10 +220,11 @@ fn open(store: *api.prompt_cache.Store, o: api.Open, root: []const u8, id: u64, 
     return rows.attach(store.gpa, store, opts);
 }
 
-test "GLM disk attach: TF_KV_SHARE and more ranks than the prefixes hold are refused by name" {
+test "GLM disk attach: TF_KV_SHARE, TF_GLM_KV_RANKS and more ranks than the prefixes hold are refused by name" {
     const e = try std.testing.allocator.create(Engine);
     defer std.testing.allocator.destroy(e);
     e.share_pages = false;
+    e.c.kv_ranks = false;
     e.share.world = prefix_buf.len;
     try refusal(e);
     e.share.world = prefix_buf.len + 1;
@@ -230,6 +232,9 @@ test "GLM disk attach: TF_KV_SHARE and more ranks than the prefixes hold are ref
     e.share.world = 2;
     e.share_pages = true;
     try std.testing.expectError(error.KvShareWithLearnConversations, refusal(e));
+    e.share_pages = false;
+    e.c.kv_ranks = true;
+    try std.testing.expectError(error.KvRanksWithLearnConversations, refusal(e));
 }
 
 test "CUDA disk open: GLM's store takes the shared attach's staging floor, so a 125K-token state is staged, not StagingFull" {

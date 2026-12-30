@@ -5,6 +5,8 @@ const page_rows = @import("cuda_state.zig").page_rows;
 const Shape = @import("cuda_state.zig").Shape;
 const Config = @import("config.zig").Config;
 const cache = @import("cuda_dsa_block.zig");
+const kv_ranks = @import("cuda_kv_ranks.zig");
+const key_ranks = @import("cuda_key_ranks.zig");
 
 const walk = @import("core").state_walk.Device;
 
@@ -27,8 +29,18 @@ pub const Part = walk.Part;
 pub const max_caches = 79;
 /// GLM-5.4's second key sets a plan carries at most, one a looped layer (the release: 28).
 const max_looped = 32;
+
+/// Latent rows and index keys below `at` that one rank's cache `j` holds: with TF_GLM_KV_RANKS its share (at most).
+const Held = struct { latent: usize, keys: usize };
+fn held(c: *const Config, j: usize, main: usize, at: usize, pool: usize) Held {
+    const parted = c.kv_ranks and j < main; // the MTP layer's stay whole
+    return .{
+        .latent = if (parted) kv_ranks.localRows(at, c.shares) else at,
+        .keys = if (parted and key_ranks.apart(c)) key_ranks.owned(at, 0, c.shares) else at / pool,
+    };
+}
 pub const Plan = struct {
-    parts: [5 * max_caches + 3 + max_looped]Part = undefined,
+    parts: [5 * max_caches + 4 + max_looped]Part = undefined,
     count: usize = 0,
     len: usize = 0,
     ids: []const u32 = &.{}, // a paged sequence's pages in row order
@@ -92,8 +104,9 @@ pub const Plan = struct {
     }
 
     fn latentPart(st: *const State, c: *const Config, at: usize, part: Part) bool {
-        for (st.caches) |x| {
-            const latent_len = at * @as(usize, c.latentRowBytes(x.ls != 0));
+        for (st.caches, 0..) |x, j| {
+            const latent_len = held(c, j, st.caches.len, at, 1).latent * @as(usize, c.latentRowBytes(x.ls != 0));
+            if (c.kv_ranks and x.pk_rows != 0 and part.live == x.pk) return true; // no later row writes a key below `at`
             if (part.live == x.lc and part.len + part.from == latent_len) return true;
             if (x.ls != 0 and part.live == x.ls and part.len == at * @sizeOf(f32)) return true;
         }
@@ -122,6 +135,12 @@ pub const Plan = struct {
             try p.rows(st, c, st.mtp_caches, st.caches.len, n);
         }
         if (st.loop) |*k| try p.second(st, c, k, at);
+        if (st.near != 0) { // TF_GLM_KV4=tfq4.5: the newest rows in bf16, which a reply writes over
+            if (p.count == p.parts.len) return error.SnapshotShape;
+            p.parts[p.count] = .{ .live = st.near, .len = st.near_bytes };
+            p.count += 1;
+            p.len = try std.math.add(usize, p.len, st.near_bytes);
+        }
         if (st.mtp_pos_dev < st.arena.buf.ptr or st.mtp_pos_dev - st.arena.buf.ptr > st.arena.buf.len)
             return error.SnapshotShape;
         const end = if (st.table != 0) st.table else st.arena.buf.ptr + st.arena.buf.len; // its table stays its own
@@ -133,9 +152,10 @@ pub const Plan = struct {
     fn rows(p: *Plan, st: *const State, c: *const Config, x: cache.Caches, j: usize, at: usize) !void {
         const s = Shape.ofFormat(c, st.caches.len + 1, x.ls != 0);
         const latent_row: usize = c.latentRowBytes(x.ls != 0);
-        const latent = try std.math.mul(usize, at, latent_row);
+        const own = held(c, j, st.caches.len, at, s.pool);
+        const latent = try std.math.mul(usize, own.latent, latent_row);
         const ring = if (x.pk_rows == 0) 0 else try std.math.mul(usize, @min(at, st.ring_rows), st.ring_row); // shared: none
-        const pooled = try std.math.mul(usize, @min(at / s.pool + 2, x.pk_rows), s.keyRow());
+        const pooled = try std.math.mul(usize, @min(own.keys + 2, x.pk_rows), s.keyRow());
         try p.addCache(st, x, x.lc, latent, page_rows * latent_row, x.ps);
         // E4M3 scales: beside the codes in the arena, or on pages a part's 512 after its codes
         if (x.ls != 0) try p.addCache(st, x, x.ls, try std.math.mul(usize, at, @sizeOf(f32)), page_rows * @sizeOf(f32), x.ps);
@@ -183,3 +203,18 @@ pub const Plan = struct {
         p.count += 1;
     }
 };
+
+test "resident slots: over divided caches a kept state counts a rank's rows and keys, and the MTP layer's whole" {
+    const t = std.testing;
+    var c: Config = undefined;
+    c.kv_ranks = true;
+    c.kv4 = true;
+    c.shares = 3;
+    try t.expectEqual(Held{ .latent = 2048, .keys = 683 }, held(&c, 0, 78, 2048, 1));
+    try t.expectEqual(Held{ .latent = 2048 + 683, .keys = 1366 }, held(&c, 77, 78, 4096, 1));
+    try t.expectEqual(Held{ .latent = 4096, .keys = 4096 }, held(&c, 78, 78, 4096, 1));
+    c.kv4 = false; // bf16 index keys stay whole on every rank
+    try t.expectEqual(Held{ .latent = 2048 + 683, .keys = 4096 }, held(&c, 0, 78, 4096, 1));
+    c.kv_ranks = false;
+    try t.expectEqual(Held{ .latent = 4096, .keys = 1024 }, held(&c, 0, 11, 4096, 4));
+}
