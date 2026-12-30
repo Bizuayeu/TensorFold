@@ -216,7 +216,8 @@ __device__ __forceinline__ void fitq_finish(float (&v)[4], int lane, const float
     for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(__fmul_rn(v[j], unit), fabsf(s[j] = __ldg(scale + j)));
     fwht128(v, lane);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(copysignf(HAD_SCALE, s[j]), v[j]);
+    for (int j = 0; j < 4; ++j)
+        v[j] = __fmul_rn(__int_as_float(__float_as_int(HAD_SCALE) | (__float_as_int(s[j]) & 0x80000000)), v[j]);
 }
 
 }  // namespace tf_exl3
