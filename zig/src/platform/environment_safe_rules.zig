@@ -146,7 +146,7 @@ pub const rules = [_]Rule{
     .{ .name = "TF_GLM_DFLASH2_ONE_SYNC", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 0; one synchronization before the same two DFlash2 readback downloads)" },
     .{ .name = "TF_GLM_METAL_EARLY_DRAFT", .scope = .glm, .kind = .flag, .forms = "0 or 1 (1: commit built-in MTP drafts early and reuse one-stream absorb outputs; default 0)" },
     .{ .name = "TF_GLM_PREFILL_OVERLAP", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
-    .{ .name = "TF_GLM_KV4", .scope = .glm, .kind = .word, .words = &.{ "0", "1", "tfq4.5" }, .forms = "0, 1 or tfq4.5 (1 keeps full GLM's latent cache rows in 4 bits, tfq4.5 as TFQ v6 turbo rows over the ranks, lossy forms; unset or blank keeps bf16)" },
+    .{ .name = "TF_GLM_KV4", .scope = .glm, .kind = .word, .words = &.{ "0", "1", "tfq4.5" }, .forms = "0, 1 or tfq4.5 (1 keeps full GLM's latent cache rows in 4 bits, tfq4.5 as TFQ v6 turbo rows over the ranks; unset or blank keeps bf16)" },
     .{ .name = "TF_GLM_KV4_ROUND", .scope = .glm, .kind = .word, .words = &.{ "0", "1", "tfq4.5", "tfq5", "tfq5.5" }, .forms = "0, 1, tfq4.5, tfq5 or tfq5.5 (1 keeps bf16 rows holding what TF_GLM_KV4's read back, tfq.. what TFQ v6 rows of that rate would, to measure the loss)" },
     .{ .name = "TF_GLM_KV_RANKS", .scope = .glm, .kind = .flag, .forms = "0 or 1 (1 puts one sequence's latent rows over full GLM's ranks; unset or blank keeps them on every rank)" },
     .{ .name = "TF_GLM_EMBED_FILE", .scope = .glm, .kind = .flag, .forms = "0 or 1 (1 leaves the bf16 token table in its checkpoint file for the GPU to read there; unset or blank loads it)" },
