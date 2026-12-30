@@ -3,6 +3,7 @@ const std = @import("std");
 const exl3 = @import("exl3.zig");
 const ex = @import("exl3_experts.zig");
 const tables = @import("fitq2_tiles.zig");
+const grouped = @import("grouped.zig");
 
 fn testLayer() ex.Layer {
     var l = std.mem.zeroes(ex.Layer);
@@ -191,6 +192,66 @@ test "a FITQ layer is launched from its own checked tables, by decode and prompt
     l.uniform_k2_d = 8;
     try std.testing.expectError(error.UnsupportedExl3Width, ex.fitqKernels(l));
     try std.testing.expect(!ex.prompt.eligible(l));
+}
+
+/// The table addresses each FITQ product and output step is launched with, by its function's tag.
+const Seen = struct {
+    const abi = @import("abi.zig");
+    const Want = struct { tag: usize, at: []const usize };
+    const wants = [_]Want{
+        .{ .tag = 10, .at = &.{ 2, 3, 4, 5 } }, // decode: gate and up, then their widths
+        .{ .tag = 13, .at = &.{ 12, 13 } }, // their output step: the widths
+        .{ .tag = 11, .at = &.{ 2, 3, 4, 5 } }, // down, passed twice
+        .{ .tag = 21, .at = &.{ 2, 3, 17, 18 } }, // prompts: gate and up, then their widths
+        .{ .tag = 22, .at = &.{ 1, 10 } }, // down and its widths
+    };
+    var got: [wants.len][4]u64 = undefined;
+    var calls: [wants.len]usize = undefined;
+
+    fn launch(f: abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
+        for (wants, &got, &calls) |w, *g, *n| if (@intFromPtr(f) == w.tag) {
+            for (w.at, 0..) |i, j| g[j] = @as(*const u64, @ptrCast(@alignCast(args.?[i].?))).*;
+            n.* += 1;
+        };
+        return 0;
+    }
+};
+
+test "FITQ decode and prompt launches pass the checked tables' addresses, and none of the layer's own" {
+    var d: @import("driver.zig").Driver = undefined;
+    d.api.cuLaunchKernel = Seen.launch;
+    const Fn = @import("module.zig").Function;
+    const f = struct {
+        fn at(x: *const @import("driver.zig").Driver, tag: usize) Fn {
+            return .{ .d = x, .handle = @ptrFromInt(tag) };
+        }
+    }.at;
+    var e: ex.Experts = undefined;
+    e.group, e.rot_in, e.fitq_gateup, e.fitq_down = .{ f(&d, 1), f(&d, 1), f(&d, 13), f(&d, 1) };
+    for (&e.fitq, 10..) |*x, tag| x.* = f(&d, tag);
+    var k: ex.prompt.Kernels = undefined;
+    k.fitq = .{ f(&d, 1), f(&d, 21), f(&d, 22) };
+    var router: grouped.Router = undefined;
+    router.plan_small = f(&d, 1);
+
+    var l = testLayer();
+    l.uniform_k2_gu, l.uniform_k2_d, l.shared_input = .{ exl3.fitq + 4, exl3.fitq + 5, true };
+    l.fitq = try testTables(&l);
+    l.gate, l.up, l.down, l.gate_k2, l.up_k2, l.down_k2 = .{ 1, 3, 5, 7, 9, 11 }; // unchecked: no launch may see them
+    const t = l.fitq.?;
+    const s: @import("stream.zig").Stream = .{ .d = &d, .handle = null };
+    const plan: grouped.Plan = .{ .members = 16, .items = 32, .counts = 48, .rank = 64, .hist = 80 };
+    Seen.calls = @splat(0);
+    try e.runSlots(s, l, 16, l.dims, .bf16, 32, 1, .{ .xg = 1, .xu = 1, .xd = 1, .z = 1, .y = 1, .ids = 1, .count = 1, .members = 1, .rows = 1, .slots = 2 });
+    try std.testing.expectEqual([5]usize{ 1, 1, 1, 0, 0 }, Seen.calls);
+    try k.run(&e, router, s, l, 16, l.dims, 32, 1, .{ .xg = 1, .xu = 1, .xd = 1, .rows = 1, .slots = 2 }, plan, 48, null);
+    try std.testing.expectEqual([5]usize{ 1, 1, 1, 1, 1 }, Seen.calls);
+    const gu = [4]u64{ t.gate.ptrs, t.up.ptrs, t.gate.entries, t.up.entries };
+    try std.testing.expectEqual(gu, Seen.got[0]);
+    try std.testing.expectEqualSlices(u64, gu[2..], Seen.got[1][0..2]);
+    try std.testing.expectEqual([4]u64{ t.down.ptrs, t.down.ptrs, t.down.entries, t.down.entries }, Seen.got[2]);
+    try std.testing.expectEqual(gu, Seen.got[3]);
+    try std.testing.expectEqualSlices(u64, &.{ t.down.ptrs, t.down.entries }, Seen.got[4][0..2]);
 }
 
 test "Side.table uploads what it checked: each share's address and entry, and nothing for a share or record it refuses" {
