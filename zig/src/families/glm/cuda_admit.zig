@@ -6,7 +6,7 @@ const formats = @import("cuda_formats.zig");
 
 /// Whether the engine reads this checkpoint; `is_tfq` from cuda_tfq3.isTfq3 (its tables, not config.json).
 pub fn admit(gpa: std.mem.Allocator, config_json: []const u8, is_tfq: bool, why: *core.modelopt.Why) !void {
-    if (is_tfq or plain(gpa, config_json)) return;
+    if (is_tfq or plain(gpa, config_json) or loopFitq(gpa, config_json)) return;
     return if (exl3.isExl3(gpa, config_json)) exl3.admit(gpa, config_json, why) else formats.admit(gpa, config_json, why);
 }
 
@@ -20,6 +20,15 @@ pub fn plain(gpa: std.mem.Allocator, config_json: []const u8) bool {
     if (t != .string or !std.mem.eql(u8, t.string, @import("config_loop.zig").model_type)) return false;
     const text = root.get("text_config") orelse return false;
     return !root.contains("quantization_config") and text == .object and !text.object.contains("quantization_config");
+}
+
+/// GLM-5.4 in FITQ 2.0: the loader refuses the codes and rotations its kernels do not take.
+fn loopFitq(gpa: std.mem.Allocator, config_json: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, config_json, .{}) catch return false;
+    defer parsed.deinit();
+    if (!@import("config.zig").isFitq(exl3.block(parsed.value))) return false;
+    const t = parsed.value.object.get("model_type") orelse return false;
+    return t == .string and std.mem.eql(u8, t.string, @import("config_loop.zig").model_type);
 }
 
 const testing = std.testing;
@@ -74,4 +83,12 @@ test "GLM EXL3: an all-EXL3 mul1 checkpoint is refused by name, before any weigh
     // a mul1 block under text_config is the same kind
     try testing.expectError(error.UnsupportedQuant, admit(gpa, "{\"text_config\": {\"quantization_config\": {\"quant_method\": \"exl3\", \"bits\": 4, \"codebook\": \"mul1\"}}}", false, &why));
     try testing.expectEqualStrings(exl3.mul1_refusal, why.text());
+}
+
+test "GLM FITQ: GLM-5.4's folder is admitted, another GLM's is refused" {
+    const gpa = testing.allocator;
+    var why: core.modelopt.Why = .{};
+    const block = "\"quantization_config\": {\"quant_method\": \"fitq\", \"manifest\": \"fitq_manifest.json\"}}";
+    try admit(gpa, "{\"model_type\": \"glm_loop\", " ++ block, false, &why);
+    try testing.expectError(error.NotModelOpt, admit(gpa, "{\"model_type\": \"glm5_next\", " ++ block, false, &why));
 }
