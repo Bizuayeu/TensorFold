@@ -253,11 +253,11 @@ projection group must equal its members alone, and the prompt kernels must equal
 filled with NaNs. Eleven controls: tiles in their stored word order (dense and experts), outputs without their signs
 (dense and both output steps) or their bias, weights read back under one folded scale, a width table one block short, an
 output step past its expert's share, and scales swapped in a group and between gate and up.
-The kernels take neither a record's unit nor its rotations, and trust the experts' tables. So a dense weight comes from
-`fitq2_tiles.weight` and an expert table from `Side.table`. Both admit the record: its width's own unit and rotations of
-128. A table entry past an expert's own tiles or the layer's width is refused. Dense, group, decode and prompt launches
-refuse a FITQ layer whose weight or tables came another way (`fitq2_tiles.zig`, `exl3_experts.zig`,
-`fitq2_admit_test.zig`).
+The kernels take neither a record's unit nor its rotations, and trust the experts' tables. So a dense weight carries its
+record's terms and its buffers, and each launch checks them again: the width's own unit, rotations of 128, sizes,
+alignment and the columns it covers (`fitq2_tiles.launches`). `Side.table` checks each expert's record and share, uploads
+the tables itself, and decode and prompt launches take those addresses alone (`fitq2_launch_test.zig`,
+`fitq2_admit_test.zig`). GLM's loader builds both from a FITQ 2.0 folder (`cuda_fitq_load.zig`).
 
 HIP also checks EXL3's projections for decode rows (`exl3/exl3.hip`, CUDA's `exl3_block/linear.cu`): `tf_exl3_rot_in`
 (bf16 rows times suh, rotated by 128 and rounded to fp16) and `tf_exl3_linear` at 2, 3, 4, 5, 6 and 8 bits (mul1) on 4

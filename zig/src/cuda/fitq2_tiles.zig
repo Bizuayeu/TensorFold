@@ -45,17 +45,68 @@ pub fn admit(r: anytype) !u32 {
     return halves;
 }
 
-/// A dense weight's parts on the device: `r`'s own, or a rank's whole blocks of them, K-major tiles in paired words.
-pub const Parts = struct { trellis: u64, bytes: u64, suh: u64, svh: u64, bias: u64 = 0, k: usize, n: usize };
+/// Device memory a loader filled.
+pub const Buffer = struct {
+    ptr: u64 = 0,
+    bytes: u64 = 0,
 
-/// The dense weight of record `r`; Linear launches no FITQ width but from here (Weight.admitted).
+    /// Whether it holds `count` values of `size` bytes at an address aligned to `by`.
+    pub fn holds(b: Buffer, count: u64, size: u64, by: u64) bool {
+        const need = std.math.mul(u64, count, size) catch return false;
+        _ = std.math.add(u64, b.ptr, need) catch return false;
+        return b.ptr != 0 and b.ptr % by == 0 and need <= b.bytes;
+    }
+};
+
+/// What a dense FITQ weight was built from: its record's own terms, and the whole buffers a rank holds of it.
+pub const Source = struct {
+    halves: u32,
+    unit: f64,
+    rot_in: usize,
+    rot_out: usize,
+    k: usize,
+    n: usize,
+    trellis: Buffer, // K-major tiles, words paired
+    suh: Buffer, // fp16 [k]
+    svh: Buffer, // fp32 [n], each s_row with its output's sign
+    bias: Buffer = .{}, // fp16 [n]; empty: none
+
+    fn kernels(s: Source) !void {
+        const plain = s.halves == exl3.fitq + 16;
+        if (exl3.variantIndex(s.halves, .mul1, 4) == null) return error.UnsupportedExl3Width;
+        if (s.rot_in != block or s.rot_out != @as(usize, if (plain) 1 else block)) return error.UnsupportedFitqRotation;
+        if (!plain and s.unit != unit(s.halves).?) return error.UnsupportedFitqUnit;
+        const most = std.math.maxInt(i32); // the launch's own integers
+        if (s.k == 0 or s.n == 0 or s.k % block != 0 or s.n % block != 0 or s.k > most or s.n > most) return error.Exl3Shape;
+        if (!s.trellis.holds(@as(u64, s.k / 16) * (s.n / 16), exl3.tileWords(s.halves) * 4, 16)) return error.BadTrellis;
+        if (!s.suh.holds(s.k, 2, 2) or !s.svh.holds(s.n, 4, 4)) return error.BadScales;
+        if (s.bias.ptr != 0 and !s.bias.holds(s.n, 2, 2)) return error.BadScales;
+    }
+};
+
+/// A dense weight's buffers and shape on this rank: all of its record, or whole 128-blocks of either axis.
+pub const Parts = struct { trellis: Buffer, suh: Buffer, svh: Buffer, bias: Buffer = .{}, k: usize, n: usize };
+
+/// The dense weight of record `r`.
 pub fn weight(r: anytype, p: Parts) !exl3.Weight {
     const halves = try admit(r);
-    if (exl3.variantIndex(halves, .mul1, 4) == null) return error.UnsupportedExl3Width;
-    if (p.k == 0 or p.n == 0 or p.k % block != 0 or p.n % block != 0 or p.k > r.shape[1] or p.n > r.shape[0]) return error.Exl3Shape;
-    if (p.trellis == 0 or p.k / 16 * (p.n / 16) * exl3.tileWords(halves) * 4 > p.bytes) return error.BadTrellis;
+    if (p.k > r.shape[1] or p.n > r.shape[0]) return error.Exl3Shape;
+    const s: Source = .{ .halves = halves, .unit = r.unit, .rot_in = r.rot_in, .rot_out = r.rot_out, .k = p.k, .n = p.n, .trellis = p.trellis, .suh = p.suh, .svh = p.svh, .bias = p.bias };
+    try s.kernels();
     const st = exl3.strides(p.k, p.n, halves, false);
-    return .{ .trellis = p.trellis, .suh = p.suh, .svh = p.svh, .bias = p.bias, .k = @intCast(p.k), .n = @intCast(p.n), .halves = halves, .codebook = .mul1, .stride_k = st.k, .stride_nb = st.nb, .admitted = true };
+    return .{ .trellis = p.trellis.ptr, .suh = p.suh.ptr, .svh = p.svh.ptr, .bias = p.bias.ptr, .k = @intCast(p.k), .n = @intCast(p.n), .halves = halves, .codebook = .mul1, .stride_k = st.k, .stride_nb = st.nb, .fitq = s };
+}
+
+/// Whether the kernels may launch `w`: whole 128-blocks of columns of a source they take, each address in its buffers.
+pub fn launches(w: exl3.Weight) bool {
+    const s = w.fitq orelse return false;
+    s.kernels() catch return false;
+    if (w.halves != s.halves or w.codebook != .mul1 or w.k != s.k or w.suh != s.suh.ptr or w.svh < s.svh.ptr) return false;
+    const past = w.svh - s.svh.ptr;
+    if (w.n == 0 or w.n % block != 0 or past % (block * 4) != 0 or past / 4 > s.n or w.n > s.n - past / 4) return false;
+    const st = exl3.strides(s.k, s.n, s.halves, false);
+    return w.stride_k == st.k and w.stride_nb == st.nb and w.trellis == s.trellis.ptr + past / (block * 4) * st.nb * 4 and
+        w.bias == if (s.bias.ptr == 0) 0 else s.bias.ptr + past / 2;
 }
 
 /// One expert's own tiles on the device, and the 128-blocks it holds of the split axis.
@@ -80,110 +131,49 @@ pub const Side = struct {
         return @intCast(s.halves | held << 8);
     }
 
-    /// Every expert's entry into `out`, each expert's record admitted at this side's width.
-    pub fn table(s: Side, records: anytype, shares: []const Share, out: []i32) !Table {
-        if (shares.len == 0 or records.len != shares.len or out.len != shares.len) return error.BadExperts;
-        for (records, shares, out) |r, x, *v| {
+    /// This side's tables, each expert's record admitted at its width; `sink.put` uploads them and gives the address.
+    pub fn table(s: Side, gpa: std.mem.Allocator, records: anytype, shares: []const Share, sink: anytype) !Table {
+        if (shares.len == 0 or records.len != shares.len) return error.BadExperts;
+        const ptrs = try gpa.alloc(u64, shares.len);
+        defer gpa.free(ptrs);
+        const entries = try gpa.alloc(i32, shares.len);
+        defer gpa.free(entries);
+        for (records, shares, ptrs, entries) |r, x, *p, *v| {
             if (try admit(r) != s.halves) return error.UnsupportedExl3Width;
             v.* = try s.entry(x.ptr, x.bytes, x.held);
+            p.* = x.ptr;
         }
-        return .{ .side = s, .experts = shares.len };
+        const t: Table = .{ .side = s, .experts = shares.len, .ptrs = try sink.put(.ptrs, std.mem.sliceAsBytes(ptrs)), .entries = try sink.put(.entries, std.mem.sliceAsBytes(entries)) };
+        return if (t.ptrs == 0 or t.ptrs % 8 != 0 or t.entries == 0 or t.entries % 4 != 0) error.BadExperts else t;
     }
 };
 
-/// A side's checked tables, and where the loader put them on the device.
+/// A side's checked tables on the device, whose addresses its launches take.
 pub const Table = struct {
     side: Side,
     experts: usize,
-    ptrs: u64 = 0, // u64 [experts], the shares' addresses
-    entries: u64 = 0, // i32 [experts], the width table
+    ptrs: u64, // u64 [experts], the shares' addresses
+    entries: u64, // i32 [experts], the width table
 
-    pub fn at(t: Table, ptrs: u64, entries: u64) Table {
-        return .{ .side = t.side, .experts = t.experts, .ptrs = ptrs, .entries = entries };
-    }
-
-    fn fits(t: Table, l: anytype, halves: u32, ptrs: u64, entries: u64) bool {
+    fn fits(t: Table, l: anytype, halves: u32) bool {
         return t.side.halves == halves and t.side.blocks * block == l.width and t.side.across * block == l.dims and
-            t.experts == l.experts and ptrs != 0 and t.ptrs == ptrs and entries != 0 and t.entries == entries;
+            t.experts == l.experts and t.ptrs != 0 and t.entries != 0;
     }
 };
 
-/// A layer's checked tables; the experts launch no FITQ layer whose own shapes, widths and addresses are not these.
+/// A layer's checked tables: a FITQ layer is launched from these, not from Layer's own addresses.
 pub const Tables = struct {
     gate: Table,
     up: Table,
     down: Table,
 
+    /// Whether `l` is these tables' layer: its shape and widths, its scales in place, no stride of its own.
     pub fn fits(t: Tables, l: anytype, gu: u32, d: u32) bool {
-        return t.gate.fits(l, gu, l.gate, l.gate_k2) and t.up.fits(l, gu, l.up, l.up_k2) and t.down.fits(l, d, l.down, l.down_k2);
+        for ([_]u64{ l.suh_g, l.suh_u, l.suh_d }) |p| if (p == 0 or p % 2 != 0) return false;
+        for ([_]u64{ l.svh_g, l.svh_u, l.svh_d }) |p| if (p == 0 or p % 4 != 0) return false;
+        return l.gu_stride == 0 and t.gate.fits(l, gu) and t.up.fits(l, gu) and t.down.fits(l, d);
     }
 };
-
-/// A record as core's reader gives it, for the cuda module's own tests.
-pub fn testRecord(halves: u32, k: usize, n: usize) struct { kind: enum { @"packed", plain8 }, code2: ?enum { fq2, fq2p5, fq3, fq4, fq6 }, rank: u8, shape: [2]usize, unit: f64, rot_in: usize, rot_out: usize } {
-    const plain = halves == exl3.fitq + 16;
-    return .{
-        .kind = if (plain) .plain8 else .@"packed",
-        .code2 = switch (halves -% exl3.fitq) {
-            4 => .fq2,
-            5 => .fq2p5,
-            8 => .fq4,
-            12 => .fq6,
-            else => null,
-        },
-        .rank = 2,
-        .shape = .{ n, k },
-        .unit = if (plain) 0 else unit(halves) orelse 0,
-        .rot_in = block,
-        .rot_out = if (plain) 1 else block,
-    };
-}
-
-test "FITQ 2.0 experts: the largest share an expert's tiles hold is taken, and one block more is refused" {
-    for ([_]u32{ 4, 5, 8 }) |h| {
-        const s: Side = .{ .halves = exl3.fitq + h, .blocks = 12, .across = 48 };
-        const one: u64 = 128 * 48 * 128 * h / 16; // a 128-block's tiles: its weights at h / 2 bits
-        for ([_]usize{ 1, 5, 12 }) |held| {
-            try std.testing.expectEqual(@as(i32, @intCast(exl3.fitq + h + held * 256)), try s.entry(4096, held * one, held));
-            try std.testing.expectError(error.BadExperts, s.entry(4096, held * one, held + 1));
-            try std.testing.expectError(error.BadExperts, s.entry(4096, held * one - 1, held));
-        }
-        try std.testing.expectError(error.BadExperts, s.entry(4096, 64 * one, 13)); // tiles enough, but past a row of inputs
-        try std.testing.expectError(error.BadExperts, s.entry(4096, one, 0));
-        try std.testing.expectError(error.BadExperts, s.entry(0, one, 1));
-        try std.testing.expectError(error.BadExperts, s.entry(4100, one, 1));
-    }
-    for ([_]u32{ 0, 4, exl3.fitq, exl3.fitq + 6, exl3.fitq + 12, exl3.fitq + 16 }) |h|
-        try std.testing.expectError(error.UnsupportedExl3Width, (Side{ .halves = h, .blocks = 12, .across = 48 }).entry(4096, 1 << 40, 1));
-}
-
-test "FITQ 2.0 dense weights: from an admitted record alone, and no other FITQ weight is launched" {
-    const h = exl3.fitq + 8;
-    var r = testRecord(h, 512, 256);
-    var p: Parts = .{ .trellis = 4096, .bytes = 512 * 256 / 2, .suh = 0, .svh = 0, .k = 512, .n = 256 };
-    var w = try weight(&r, p);
-    try std.testing.expect(exl3.pick(w, 1, true, true, 17) != null);
-    try std.testing.expect(exl3.pick(try w.columns(128, 128), 1, true, true, 17) != null);
-    try std.testing.expect(exl3.groupable(&.{ w, w }, 1));
-    w.admitted = false; // a descriptor put together by hand
-    try std.testing.expectEqual(null, exl3.pick(w, 1, true, true, 17));
-    try std.testing.expect(!exl3.groupable(&.{ w, w }, 1));
-    const lin: exl3.Linear = undefined;
-    try std.testing.expectError(error.UnsupportedExl3Width, lin.matmul(undefined, w, 0, .bf16, 1, 0, .bf16, 0, 0, 0));
-    p.bytes -= 1;
-    try std.testing.expectError(error.BadTrellis, weight(&r, p));
-    p.bytes += 1;
-    p.n = 384;
-    try std.testing.expectError(error.Exl3Shape, weight(&r, p));
-    p.n = 256;
-    r.unit = 0.125;
-    try std.testing.expectError(error.UnsupportedFitqUnit, weight(&r, p));
-    r = testRecord(h, 512, 256);
-    r.rot_out = 64;
-    try std.testing.expectError(error.UnsupportedFitqRotation, weight(&r, p));
-    const narrow = testRecord(exl3.fitq + 4, 512, 256); // the experts' width, which has no dense kernel
-    try std.testing.expectError(error.UnsupportedExl3Width, weight(&narrow, p));
-}
 
 test "FITQ 2.0 tiles: a ring's halves and the fine bits' halves lie word by word side by side" {
     var in: [48]u32 = undefined;

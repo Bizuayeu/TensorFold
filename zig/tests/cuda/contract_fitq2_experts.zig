@@ -193,6 +193,15 @@ pub const Grouped = struct {
     }
 };
 
+/// A loader's uploads for Side.table, on the rig.
+const Sink = struct {
+    rig: *rig_.Rig,
+
+    pub fn put(k: Sink, _: anytype, bytes: []const u8) !u64 {
+        return k.rig.input(bytes);
+    }
+};
+
 /// A whole layer's prompt kernels (rotation, gate with up, down) against its decode kernels, uneven shares and all.
 pub const Prompt = struct {
     rig: rig_.Rig,
@@ -241,31 +250,25 @@ pub const Prompt = struct {
         const h = ref.fitq;
         self.l = .{ .gate = 0, .up = 0, .down = 0, .gate_k2 = 0, .up_k2 = 0, .down_k2 = 0, .suh_g = 0, .suh_u = 0, .svh_g = 0, .svh_u = 0, .suh_d = 0, .svh_d = 0, .experts = experts, .dims = dims, .width = width, .codebook = .mul1, .uniform_k2_gu = h + 4, .uniform_k2_d = h + 5, .shared_input = true };
         var checked: tiles.Tables = undefined;
-        inline for (.{ "gate", "up", "down" }, .{ "gate_k2", "up_k2", "down_k2" }, .{ "svh_g", "svh_u", "svh_d" }, 0..) |tp, k2, svh, i| {
+        inline for (.{ "gate", "up", "down" }, .{ "svh_g", "svh_u", "svh_d" }, 0..) |tp, svh, i| { // the layer's own addresses stay 0
             const code = h + @as(u32, if (i == 2) 5 else 4);
             const n = if (i == 2) dims else width;
             const all = try a.alloc(f32, experts * n);
             defer a.free(all);
             ref.scales(rng, all);
             for (all) |*v| v.* /= 4; // products of half steps up to 22.5, times a unit near 1/8: an activation near 1
-            var ptrs: [experts]u64 = undefined;
             var shares: [experts]tiles.Share = undefined;
-            for (&ptrs, &shares, 0..) |*p, *t, e| {
+            for (&shares, 0..) |*t, e| {
                 const blocks = if (i == 1) ref.heldUp(width / 128, e) else held(width / 128, e);
                 const own = 128 * blocks;
                 var m = try ref.Matrix.random(a, rng, code, if (i == 2) own else dims, if (i == 2) dims else own, true);
                 defer m.deinit(a);
-                p.* = try self.rig.input(std.mem.sliceAsBytes(m.words));
-                t.* = .{ .ptr = p.*, .bytes = m.words.len * 4, .held = blocks };
+                t.* = .{ .ptr = try self.rig.input(std.mem.sliceAsBytes(m.words)), .bytes = m.words.len * 4, .held = blocks };
                 if (i < 2) @memset(all[e * n + own .. (e + 1) * n], 0); // past its share an expert's scales are zero
             }
-            @field(self.l, tp) = try self.rig.input(std.mem.sliceAsBytes(&ptrs));
             const side: tiles.Side = .{ .halves = code, .blocks = width / 128, .across = dims / 128 };
             const r = ref.record(code, if (i == 2) width else dims, if (i == 2) dims else 2 * width);
-            var table: [experts]i32 = undefined;
-            const made = try side.table(&@as([experts]@TypeOf(&r), @splat(&r)), &shares, &table);
-            @field(self.l, k2) = try self.rig.input(std.mem.sliceAsBytes(&table));
-            @field(checked, tp) = made.at(@field(self.l, tp), @field(self.l, k2));
+            @field(checked, tp) = try side.table(a, &@as([experts]@TypeOf(&r), @splat(&r)), &shares, Sink{ .rig = &self.rig });
             @field(self.l, svh) = try self.rig.input(std.mem.sliceAsBytes(all));
         }
         self.l.fitq = checked;

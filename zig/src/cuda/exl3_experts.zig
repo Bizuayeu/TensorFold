@@ -49,7 +49,7 @@ pub const Layer = struct {
     act_mode: i32 = 0, // 3: softcaps
     alpha: f32 = 0, // SwiGLU-OAI's sigmoid scale (act_mode 2)
     caps: [2]f32 = .{ 0, 0 }, // the gate and up softcaps (act_mode 3, Inkling 2)
-    fitq: ?exl3.fitq2_tiles.Tables = null, // a FITQ layer's checked tables; none, and it is not launched
+    fitq: ?exl3.fitq2_tiles.Tables = null, // a FITQ layer's checked tables: launches take their addresses, not those above
 };
 
 /// The item plan a call takes: the family's Router, the plan buffer the caller holds, and members an item.
@@ -151,9 +151,18 @@ fn fitqIndex(k2: u32) !usize {
     return error.UnsupportedExl3Width;
 }
 
+/// `l` as it is launched: a FITQ layer's tile and width tables are its checked ones.
+pub fn bound(l: Layer) Layer {
+    const t = l.fitq orelse return l;
+    var b = l;
+    b.gate, b.up, b.down = .{ t.gate.ptrs, t.up.ptrs, t.down.ptrs };
+    b.gate_k2, b.up_k2, b.down_k2 = .{ t.gate.entries, t.up.entries, t.down.entries };
+    return b;
+}
+
 /// A FITQ layer's grouped kernels for gate/up and for down; null for EXL3, an error where its widths disagree.
-fn fitqKernels(l: Layer) !?[2]usize {
-    if (@max(l.uniform_k2, l.uniform_k2_gu, l.uniform_k2_d) < exl3.fitq) return null;
+pub fn fitqKernels(l: Layer) !?[2]usize {
+    if (@max(l.uniform_k2, l.uniform_k2_gu, l.uniform_k2_d) < exl3.fitq) return if (l.fitq == null) null else error.UnsupportedExl3Width;
     const w = prompt.widths(l);
     if (l.codebook != .mul1 or l.act_mode != 0 or l.mixed_gu != 0 or l.mixed_d != 0) return error.UnsupportedExl3Width;
     const at = .{ try fitqIndex(w.gu), try fitqIndex(w.d) };
@@ -250,7 +259,8 @@ pub const Experts = struct {
     }
 
     /// run() on an item plan (`it`): the grouped kernels in standard mode, the slot rows in `ey` (0: scratch y).
-    pub fn runWith(e: *const Experts, s: Stream, l: Layer, x: u64, x_stride: usize, x_dtype: DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch, ey: u64, it: ?Items) !void {
+    pub fn runWith(e: *const Experts, s: Stream, layer: Layer, x: u64, x_stride: usize, x_dtype: DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch, ey: u64, it: ?Items) !void {
+        const l = bound(layer);
         const d = l.dims;
         const w = l.width;
         const slots = sc.slots;
@@ -451,104 +461,6 @@ fn testLayer() Layer {
     l.width = 256;
     l.codebook = .mul1;
     return l;
-}
-
-/// `l`'s checked tables: every expert whole, but up's last a block short.
-pub fn testTables(l: *Layer) !exl3.fitq2_tiles.Tables {
-    const tables = exl3.fitq2_tiles;
-    l.gate, l.up, l.down, l.gate_k2, l.up_k2, l.down_k2 = .{ 16, 32, 48, 64, 80, 96 };
-    const w = prompt.widths(l.*);
-    var made: [3]tables.Table = undefined;
-    for (&made, [_]u32{ w.gu, w.gu, w.d }, 0..) |*t, h, i| {
-        const side: tables.Side = .{ .halves = h, .blocks = l.width / 128, .across = l.dims / 128 };
-        const r = tables.testRecord(h, 1024, 1024);
-        var shares: [9]tables.Share = @splat(.{ .ptr = 4096, .bytes = l.width * l.dims * (h - exl3.fitq) / 16, .held = side.blocks });
-        if (i == 1) shares[8] = .{ .ptr = 4096, .bytes = shares[8].bytes / 2, .held = side.blocks - 1 };
-        var entries: [9]i32 = undefined;
-        t.* = (try side.table(&@as([9]@TypeOf(&r), @splat(&r)), &shares, &entries)).at(16 * (i + 1), 16 * (i + 4));
-    }
-    return .{ .gate = made[0], .up = made[1], .down = made[2] };
-}
-
-test "a FITQ layer without its own checked tables is launched by neither decode nor prompts" {
-    var l = testLayer();
-    l.uniform_k2_gu = exl3.fitq + 4;
-    l.uniform_k2_d = exl3.fitq + 5;
-    l.shared_input = true;
-    l.fitq = try testTables(&l);
-    _ = try fitqKernels(l);
-    try std.testing.expect(prompt.eligible(l));
-    const e: Experts = undefined;
-    const sc: Scratch = .{ .xg = 0, .xu = 0, .xd = 0, .z = 0, .y = 0, .ids = 0, .count = 0, .members = 0, .rows = 1, .slots = 2 };
-    for (0..9) |i| {
-        var x = l;
-        switch (i) {
-            0 => x.fitq = null,
-            1 => x.gate_k2 += 16, // another table than the checked one
-            2 => x.up_k2 += 16,
-            3 => x.down_k2 += 16,
-            4 => x.gate += 16,
-            5 => x.down += 16,
-            6 => x.experts += 1,
-            7 => x.width += 128,
-            else => x.dims += 512,
-        }
-        try std.testing.expectError(error.UncheckedFitqTables, e.runSlots(undefined, x, 0, x.dims, .bf16, 0, 1, sc));
-        try std.testing.expect(!prompt.eligible(x));
-        const k: prompt.Kernels = undefined;
-        try std.testing.expectError(error.Exl3Shape, k.run(&e, undefined, undefined, x, 0, x.dims, 0, 1, undefined, undefined, 0, null));
-    }
-    const tables = exl3.fitq2_tiles;
-    const side: tables.Side = .{ .halves = exl3.fitq + 4, .blocks = 2, .across = 4 };
-    var out: [1]i32 = undefined;
-    const full: tables.Share = .{ .ptr = 4096, .bytes = 256 * 512 / 4, .held = 2 };
-    var r = tables.testRecord(exl3.fitq + 4, 512, 512);
-    _ = try side.table(&[_]@TypeOf(&r){&r}, &.{full}, &out);
-    try std.testing.expectError(error.BadExperts, side.table(&[_]@TypeOf(&r){&r}, &.{.{ .ptr = 4096, .bytes = full.bytes / 2, .held = 2 }}, &out));
-    r.unit = 0.125;
-    try std.testing.expectError(error.UnsupportedFitqUnit, side.table(&[_]@TypeOf(&r){&r}, &.{full}, &out));
-    r = tables.testRecord(exl3.fitq + 5, 512, 512);
-    try std.testing.expectError(error.UnsupportedExl3Width, side.table(&[_]@TypeOf(&r){&r}, &.{full}, &out));
-}
-
-test "a FITQ layer's widths: one for all or one a side, and every other pairing refused before a launch" {
-    const h = exl3.fitq;
-    var l = testLayer();
-    const Case = struct { all: u32 = 0, gu: u32 = 0, d: u32 = 0, want: ?[2]usize = null, refused: bool = false };
-    for ([_]Case{
-        .{},
-        .{ .all = 8 },
-        .{ .gu = 6, .d = 8 },
-        .{ .all = h + 4, .want = .{ 0, 0 } },
-        .{ .all = h + 8, .gu = h + 8, .want = .{ 2, 2 } },
-        .{ .gu = h + 4, .d = h + 5, .want = .{ 0, 1 } },
-        .{ .gu = h + 4, .refused = true },
-        .{ .d = h + 5, .refused = true },
-        .{ .gu = h + 4, .d = 8, .refused = true },
-        .{ .all = h + 4, .gu = 8, .d = 8, .refused = true },
-        .{ .all = h + 4, .gu = h + 5, .refused = true },
-        .{ .all = h + 12, .refused = true },
-        .{ .all = h, .refused = true }, // the marker with no width
-        .{ .gu = h, .d = h, .refused = true },
-        .{ .all = h + 1, .refused = true },
-    }) |t| {
-        l.uniform_k2, l.uniform_k2_gu, l.uniform_k2_d = .{ t.all, t.gu, t.d };
-        l.fitq = if (t.want == null) null else try testTables(&l);
-        if (t.refused) {
-            try std.testing.expectError(error.UnsupportedExl3Width, fitqKernels(l));
-            try std.testing.expect(!prompt.eligible(l));
-        } else try std.testing.expectEqual(t.want, try fitqKernels(l));
-    }
-    l.uniform_k2, l.uniform_k2_gu, l.uniform_k2_d = .{ 0, h + 4, h + 5 };
-    l.fitq = try testTables(&l);
-    for ([_]Codebook{ .mcg, .mul1 }) |cb| for ([_]u32{ 0, 1 << 4 }) |mask| {
-        l.codebook = cb;
-        l.mixed_gu = mask;
-        l.shared_input = true;
-        const good = cb == .mul1 and mask == 0;
-        try std.testing.expectEqual(good, prompt.eligible(l));
-        if (good) _ = try fitqKernels(l) else try std.testing.expectError(error.UnsupportedExl3Width, fitqKernels(l));
-    };
 }
 
 test "the scratch layout is 256-aligned and covered by scratchBytes" {

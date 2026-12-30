@@ -37,6 +37,7 @@ fn fitqBuilt(l: ex.Layer, gu: u32, d: u32) bool {
 }
 pub fn eligible(l: ex.Layer) bool {
     const w = widths(l);
+    if (l.fitq != null and @min(w.gu, w.d) <= fitq) return false;
     if (@max(l.uniform_k2, l.uniform_k2_gu, l.uniform_k2_d) >= fitq and (l.codebook != .mul1 or l.mixed_gu | l.mixed_d != 0 or !fitqBuilt(l, w.gu, w.d))) return false;
     const gu = built(w.gu) or builtMixed(l.mixed_gu);
     const d = built(w.d) or builtMixed(l.mixed_d);
@@ -107,7 +108,8 @@ pub const Kernels = struct {
         };
     }
     /// `skip` is the shared expert's id, equal to the routed count; its output slot stays owned by the caller.
-    pub fn run(k: Kernels, e: *const ex.Experts, router: grouped.Router, s: Stream, l: ex.Layer, x: u64, stride: usize, picks: u64, rows: usize, sc: Scratch, p: grouped.Plan, y: u64, skip: ?usize) !void {
+    pub fn run(k: Kernels, e: *const ex.Experts, router: grouped.Router, s: Stream, layer: ex.Layer, x: u64, stride: usize, picks: u64, rows: usize, sc: Scratch, p: grouped.Plan, y: u64, skip: ?usize) !void {
+        const l = ex.bound(layer);
         if (!eligible(l) or rows == 0 or rows > sc.rows or stride < l.dims or stride > std.math.maxInt(i32)) return error.Exl3Shape;
         _ = try bytes(l, rows, sc.slots);
         if (skip) |id| if (id != l.experts or l.experts == grouped.max_experts) return error.Exl3Shape;
@@ -207,10 +209,10 @@ test "mul1 prompt eligibility admits uniform 4-bit and FITQ 2/2.5-bit layers and
     try std.testing.expect(!eligible(l));
     l.shared_input = true;
     try std.testing.expect(!eligible(l)); // its tables unchecked
-    l.fitq = try ex.testTables(&l);
+    l.fitq = try @import("fitq2_launch_test.zig").testTables(&l);
     try std.testing.expect(eligible(l));
     l.uniform_k2_d = fitq + 8;
-    l.fitq = try ex.testTables(&l);
+    l.fitq = try @import("fitq2_launch_test.zig").testTables(&l);
     try std.testing.expect(!eligible(l));
     l.shared_input = false;
     l.uniform_k2_gu = 0;
