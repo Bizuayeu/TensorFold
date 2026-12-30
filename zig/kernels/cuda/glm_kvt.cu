@@ -77,8 +77,10 @@ extern "C" __global__ void __launch_bounds__(128)
   const __nv_bfloat16* row = source(src, ring, first, step, each, from + r);
   float own = 0.0f;
   for (int i = threadIdx.x; i < LATENT; i += 128) own += __bfloat162float(row[i]) * __bfloat162float(row[i]);
-  const float s = sqrtf(ordered_sum<128>(sum, own) / LATENT), by = s > 0.0f ? 1.0f / s : 0.0f;
-  for (int i = threadIdx.x; i < LATENT; i += 128) tiles[r * LATENT + i] = __bfloat162float(row[i]) * by;
+  const float s = sqrtf(ordered_sum<128>(sum, own) / LATENT);
+  const bool some = s > 0.0f && s < INFINITY;  // a NaN or an infinity keeps out of the search; rms carries it
+  const float by = some ? 1.0f / s : 0.0f;
+  for (int i = threadIdx.x; i < LATENT; i += 128) tiles[r * LATENT + i] = some ? __bfloat162float(row[i]) * by : 0.0f;
   if (threadIdx.x == 0) rms[r] = s;
 }
 
@@ -93,8 +95,10 @@ extern "C" __global__ void __launch_bounds__(128)
   hadamard512(x);
   float own = 0.0f;
   for (int i = threadIdx.x; i < LATENT; i += 128) own += x[i] * x[i];
-  const float s = sqrtf(ordered_sum<128>(sum, own) / LATENT), by = s > 0.0f ? 1.0f / s : 0.0f;
-  for (int i = threadIdx.x; i < LATENT; i += 128) tiles[r * LATENT + i] = x[i] * by;
+  const float s = sqrtf(ordered_sum<128>(sum, own) / LATENT);
+  const bool some = s > 0.0f && s < INFINITY;  // a NaN or an infinity keeps out of the search; rms carries it
+  const float by = some ? 1.0f / s : 0.0f;
+  for (int i = threadIdx.x; i < LATENT; i += 128) tiles[r * LATENT + i] = some ? x[i] * by : 0.0f;
   if (threadIdx.x == 0) rms[r] = s;
 }
 

@@ -415,7 +415,7 @@ __device__ __forceinline__ void tfq6_beam18(
         for (int t = 63; t >= 0; --t) {
             const uint32_t meta = bt[(uint32_t)t * 128u + cur];
             s_syms[t] = meta & 0xFFFFu;
-            cur = meta >> 16u;
+            cur = (meta >> 16u) & (keep_c - 1u);  // a NaN tile's paths have no parent: still inside bt
         }
         for (uint32_t t = 0u; t < 64u; ++t) {
             const uint32_t sym = s_syms[t];
