@@ -157,8 +157,10 @@ pub const Model = struct {
         if (frame.rows == 0 or cache.len != self.blocks.len) return error.BadHy4MetalFrame;
         var x = frame.streams[0];
         var y = frame.streams[1];
-        self.embedRows(e, frame.ids, x, frame.rows * ihc.streams);
-        e.barrier();
+        if (!frame.embedded) {
+            self.embedRows(e, frame.ids, x, frame.rows * ihc.streams);
+            e.barrier();
+        }
         var mem_ix: usize = 0;
         // each sub-block's tail writes the next collapse's partials (an Engram layer between them recomputes them)
         var ready = false;
@@ -226,6 +228,8 @@ pub const Model = struct {
 /// A layer's cache rows for a pass; a sparse layer's `index` runs the compressed indexer (beyond the probe's 2,048).
 pub const LayerCache = struct { rows: dense.CacheRows, key_stride: u32, index: ?index.Cache = null };
 
+const most_lookups = 8;
+
 /// One lookup layer's rows for a pass; the allocator is the C one, which any thread may use.
 const Lookup = struct {
     scratch: *const memory.Scratch,
@@ -245,6 +249,8 @@ pub const Frame = struct {
     rows: u32 = 0,
     /// Read out only the last row's logits (a prompt chunk); they land in logits row 0.
     last_logits: bool = false,
+    /// The first streams already hold this pass's rows (a chunk with pictures); encode starts at layer 0.
+    embedded: bool = false,
     streams: [2]Ref,
     ids: Ref,
     logits: Ref,
@@ -265,6 +271,7 @@ pub const Frame = struct {
             needed += @intFromBool(b.memory != null);
             if (b.attention.heads > largest.heads) largest = &b.attention;
         }
+        if (needed > most_lookups) return error.TooManyHy4Lookups;
         // one allocation, the pass's half first
         const memories = try a.alloc(memory.Scratch, 2 * needed);
         errdefer a.free(memories);
@@ -346,8 +353,8 @@ pub const Frame = struct {
     fn lookup(self: *const Frame, into: []memory.Scratch, model: *const Model, windows: []const [engram.order]u32, media: []const u32) !void {
         if (windows.len == 0 or windows.len > self.capacity or windows.len != media.len) return error.BadHy4MetalFrame;
         // each layer's table reads wait on the disk, so they wait together
-        var jobs: [8]Lookup = undefined;
-        var threads: [8]?std.Thread = @splat(null);
+        var jobs: [most_lookups]Lookup = undefined;
+        var threads: [most_lookups]?std.Thread = @splat(null);
         var n: usize = 0;
         for (model.blocks) |*b| if (b.memory) |*m| {
             if (n == jobs.len) return error.BadHy4MetalFrame;

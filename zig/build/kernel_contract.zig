@@ -32,6 +32,16 @@ pub fn hostTests(b: *std.Build, family: *std.Build.Step) void {
     @import("rms_norm_test.zig").hostTest(b, step);
     @import("bf16_round_test.zig").hostTest(b, step);
     @import("split_k_merge_test.zig").hostTest(b, step);
+    for ([_]std.builtin.OptimizeMode{ .Debug, .ReleaseSafe }) |mode| {
+        const fp8_half = b.createModule(.{
+            .root_source_file = b.path("zig/tests/contract/fp8_half_exact_test.zig"),
+            .target = b.graph.host,
+            .optimize = mode,
+        });
+        fp8_half.addIncludePath(b.path("zig/kernels/metal/core"));
+        fp8_half.addCSourceFile(.{ .file = b.path("zig/tests/contract/fp8_half_exact.cpp"), .flags = &.{"-fno-exceptions"} });
+        step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fp8_half })).step);
+    }
     const draft_bits = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("zig/tests/contract/qwen4_dflash2_bits.zig"),
         .target = b.graph.host,
@@ -159,18 +169,19 @@ pub fn hostTests(b: *std.Build, family: *std.Build.Step) void {
         .{ .name = "metal", .module = mapping_stub },
         .{ .name = "kernel_sources", .module = mapping_stub },
     } });
+    const mapping_inkling = @import("inkling2_sources.zig").standalone(b, b.graph.host, .debug);
     const mapping_root = b.createModule(.{
         .root_source_file = b.path("zig/tests/contract/metal_mapping_test.zig"),
         .target = b.graph.host,
         .optimize = .debug,
         .imports = &.{
             .{ .name = "contract", .module = contract },
-            .{ .name = "inkling2_metal", .module = @import("inkling2_sources.zig").standalone(b, b.graph.host, .debug) },
+            .{ .name = "inkling2_metal", .module = mapping_inkling },
             .{ .name = "inkling2_exl3_metal", .module = @import("inkling2_sources.zig").exl3(b, b.graph.host, .debug) },
             .{ .name = "nemochonk_metal", .module = b.createModule(.{ .root_source_file = b.path("zig/kernels/metal/nemochonk/sources.zig") }) },
             .{ .name = "metal", .module = mapping_stub },
             .{ .name = "tensorfold", .module = mapping_tf },
-            .{ .name = "kernel_sources", .module = mapping_stub },
+            .{ .name = "kernel_sources", .module = mapping_inkling.import_table.get("kernel_sources").? },
             .{ .name = "mlx_tf_kernels", .module = b.createModule(.{ .root_source_file = b.path("engines/mlx_tf/kernels/embed.zig") }) },
             .{ .name = "mlx_tf_tfq5_tables", .module = b.createModule(.{ .root_source_file = b.path("engines/mlx_tf/src/tfq5_tables.zig") }) },
             .{ .name = "nemochonk_wide_sources", .module = nemochonkWideSources(b) },
@@ -294,6 +305,7 @@ fn nemochonkExl3Sources(b: *std.Build) *std.Build.Module {
 pub fn metalRootImports(b: *std.Build, engine: *std.Build.Module, root: *std.Build.Module) void {
     root.addImport("fitq_plan", @import("metal_fitq_host.zig").module(b, root.resolved_target orelse b.graph.host, .debug, engine));
     root.addImport("fitq2_plan", @import("metal_fitq2_host.zig").module(b, root.resolved_target orelse b.graph.host, .debug, root.import_table.get("metal").?));
+    root.addImport("weight_only_metal_main", b.createModule(.{ .root_source_file = b.path("zig/tests/fixtures/weight_only_metal_main.zig") }));
     root.addImport("w4a8_nax", w4Module(b, root.resolved_target orelse b.graph.host, .Debug, root.import_table.get("metal").?, root.import_table.get("kernel_sources").?));
     inline for (.{ "inkling2_metal", "inkling2_exl3_metal", "inkling2_glue_plan", "inkling2_loop_plan", "inkling2_small_ops_plan" }) |name| root.addImport(name, engine.import_table.get(name).?);
     root.addImport("inkling2_runtime_plan", runtimePlan(b, engine.import_table.get("inkling2_glue_plan").?));

@@ -19,6 +19,7 @@ test {
     _ = @import("cuda_model_load.zig");
     _ = @import("index_recall.zig");
     _ = @import("cache_slots.zig");
+    _ = @import("lookup_rows.zig");
     _ = @import("forward.zig");
     _ = @import("exl3_weights.zig");
     _ = @import("mla_weights.zig");
@@ -27,6 +28,7 @@ test {
     _ = @import("nvfp4_weights_test.zig");
     _ = @import("fp8_pack_test.zig");
     _ = @import("vision_config_test.zig");
+    _ = @import("vision_prompt.zig");
     _ = @import("hc_cuda.zig");
     _ = @import("ihc_fused_cuda.zig");
     _ = @import("route_cuda.zig");

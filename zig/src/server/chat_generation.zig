@@ -198,7 +198,7 @@ pub const Generation = struct {
         }
         // the answer only, so a call the reasoning mentions is not made
         answer = try tool_mistral.rewrite(g.a, try tool_lfm2.dsml(g.a, try tool_ernie.dsmlFor(g.srv, g.a, answer, g.tools, false), g.tools, false), g.tools, false);
-        const shown = if (g.calls != null) try reply_text.hideInto(g.a, &g.hidden, answer, false, true, reply_text.openersOf(g.srv.markers)) else answer;
+        const shown = if (g.calls != null) try reply_text.hideInto(g.a, &g.hidden, answer[0..@import("tool_mistral_bare.zig").pendingStart(answer, g.tools)], false, true, reply_text.openersOf(g.srv.markers)) else answer;
         const vis = reply_text.heldBack(if (g.srv.info.capability(.reasoning)) reply_text.streamingVisible(shown) else shown, g.calls != null);
         const copied = @intFromPtr(vis.ptr) >= @intFromPtr(g.hidden.items.ptr) and @intFromPtr(vis.ptr) <= @intFromPtr(g.hidden.items.ptr) + g.hidden.items.len;
         const delta = g.streamed.after(vis, !copied);
@@ -400,6 +400,7 @@ pub const Generation = struct {
             reasoning = if (r.len > 0) r else null;
             content = split.answer;
         }
+        if (native == null and g.tools.len > 0 and std.mem.eql(u8, reason, "length") and @import("tool_dsml.zig").bareOpener(content)) content = "";
         // Recover unclosed-think EOS text as content only with requested reasoning, no tools and no grammar.
         const recovered = g.recover and g.thinking and reasons and reasoning != null and
             reply_text.pyStrip(content).len == 0 and
@@ -424,7 +425,7 @@ pub const Generation = struct {
             if (g.calls) |*c| {
                 // the streamer reads the closers as markup the model wrote, so the call ends with the same deltas
                 var out: std.ArrayList(Value) = .empty;
-                const final_text = if (read) content else text;
+                const final_text = if (read or c.streamed) content else text;
                 if (std.mem.eql(u8, reason, "length")) {
                     try c.finishCut(final_text, &out);
                 } else if (close.len > 0 or c.streamed or g.recipient != null) {
@@ -533,6 +534,7 @@ pub const Generation = struct {
             .finish_reason = reason,
             .prompt_tokens = prompt_len,
             .cached_tokens = cached_tokens.within(m.cached, prompt_len),
+            .cache_ticket = m.cache_ticket,
             .completion_tokens = g.collected.items.len,
             .reasoning_tokens = if (native) |n| n.reasoning_tokens else if (reply_text.directMistralCall(g.srv.markers, visible)) 0 else reply_text.reasoningCount(g.collected.items, think_end),
             .remote_prefix = m.stats.remote_prefix > 0,
