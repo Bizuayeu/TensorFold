@@ -38,6 +38,17 @@ pub fn admit(c: *Config, s: @import("cuda_ranks.zig").Settings) !void {
     std.log.info("glm: TF_GLM_KV_RANKS=1, latent rows past {d}{s} on one rank each", .{ head, if (key_ranks.apart(c)) ", and every index key," else "" });
 }
 
+/// The streams a server opens with such a cache: one. The default count is cut to it, --parallel's own past it refused.
+pub fn streams(on: bool, count: u32, fixed: bool) error{KvRanksOneStream}!u32 {
+    if (!on or count <= 1) return count;
+    return if (fixed) error.KvRanksOneStream else 1;
+}
+
+/// The streams this server opens: one with TF_GLM_KV_RANKS=1, else as asked.
+pub fn requestedLanes(count: u32, fixed: bool) error{KvRanksOneStream}!u32 {
+    return streams(std.mem.eql(u8, @import("cuda_ranks.zig").environment("TF_GLM_KV_RANKS") orelse "0", "1"), count, fixed);
+}
+
 /// Rows a rank's cache holds of a sequence of up to `capacity`: past the head whole pairs, as `gather` sends them.
 pub fn localRows(capacity: usize, world: usize) usize {
     return if (capacity <= head) capacity else head + pairs(perRank(capacity, world));
@@ -476,6 +487,14 @@ test "GLM KV thirds: each looped indexed layer's lists have their own slot, the 
     try t.expectEqual(@as(usize, 2), runOf(&c, 26, 28)); // a cut load's
     c.loop = .{};
     try t.expect(listsOf(&c) == 1 and listOf(&c, 40) == 0);
+}
+
+test "GLM KV thirds: a server opens one stream, and refuses --parallel past it" {
+    try t.expectEqual(@as(u32, 28), try streams(false, 28, true));
+    try t.expectEqual(@as(u32, 1), try streams(true, 28, false));
+    try t.expectEqual(@as(u32, 1), try streams(true, 1, true));
+    try t.expectError(error.KvRanksOneStream, streams(true, 2, true));
+    try t.expect(@import("cuda_native.zig").explain(null, error.KvRanksOneStream) != null);
 }
 
 test "GLM KV thirds: refused beside other cache forms and on GLM-5.3-Flash, and off unless asked" {
