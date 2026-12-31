@@ -51,6 +51,8 @@ fn direct(s: *Set) !void {
         "hy4_flash_affine_experts",
         "hy4_flash_expert_tiles",
         "hy4_flash_tensor_dispatch",
+        "hy4_flash_bf16",
+        "hy4_flash_fitq2",
     }) |name| try s.raw("hy4-flash", name, @field(ks, name));
     try s.raw("lfm3", "lfm3_vision", ks.lfm3_vision);
     try s.raw("uocr", "uocr", ks.uocr);
@@ -68,6 +70,9 @@ fn deepseek(s: *Set) !void {
     const x3x = @import("../src/families/deepseek_v41/metal/exl3_exact_dense.zig");
     try s.rawFrom("deepseek-v41", "exl3_exact_units", &.{ ks.core_exl3_nax, ks.dsv41.exl3_exact_units }, x3x.units_text);
     try s.rawFrom("deepseek-v41", "exl3_exact_walk", &.{ ks.core_exl3_walk, ks.dsv41.exl3_exact_walk }, x3x.walk_text);
+    const x3r = @import("../src/families/deepseek_v41/metal/exl3_round_dense.zig");
+    try s.rawFrom("deepseek-v41", "exl3_round_units", &.{ ks.core_exl3_nax, ks.dsv41.exl3_exact_units, ks.dsv41.exl3_round_units }, x3r.units_text);
+    try s.rawFrom("deepseek-v41", "exl3_round_wide", &.{ ks.core_exl3_walk, ks.dsv41.exl3_round_wide }, x3r.wide_text);
     try s.rawFrom("deepseek-v41", "early", &.{ ks.dsv41.keyed, ks.dsv41.early }, ks.dsv41.keyed ++ ks.dsv41.early);
     try s.rawFrom("deepseek-v41", "markov", &.{ ks.dsv41.keyed, ks.dsv41.markov }, ks.dsv41.keyed ++ ks.dsv41.markov);
     try s.rawFrom("deepseek-v41", "early_filtered", &.{ ks.dsv41.keyed, ks.dsv41.early_filtered }, ks.dsv41.keyed ++ ks.dsv41.early_filtered);

@@ -122,7 +122,7 @@ pub const rules = [_]Rule{
     .{ .name = "TF_NEMOTRON_SALM_DRAFT_COVERAGE", .scope = .nemotron, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_NEMOTRON_SALM_MTP_4BIT", .scope = .nemotron, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_HY4_ENGRAM", .scope = .metal, .kind = .word, .words = &.{ "nvme", "ram", "gpu" }, .forms = "nvme, ram or gpu (where Hy4-flash's Engram tables live; default nvme)" },
-    .{ .name = "TF_HY4_DRAFT_BITS", .scope = .metal, .kind = .u32, .only = &.{ 4, 8, 16 }, .forms = "4, 8 or 16 (Hy4-flash's DFly2 linears quantized at load; default 16, BF16)" },
+    .{ .name = "TF_HY4_DRAFT_BITS", .scope = .metal, .kind = .u32, .only = &.{ 4, 6, 8, 16 }, .forms = "4, 6, 8 or 16 (Hy4-flash's DFly2 linears quantized at load; default 16, BF16)" },
     .{ .name = "HF_TOKEN", .scope = .hub, .kind = .path, .trim = " \t\n\r\x0b\x0c", .forms = "a Hugging Face token without control characters (pull only)" },
     .{ .name = "HUGGING_FACE_HUB_TOKEN", .scope = .hub, .kind = .path, .trim = " \t\n\r\x0b\x0c", .forms = "a Hugging Face token without control characters (pull only)" },
     .{ .name = "HF_TOKEN_PATH", .scope = .hub, .kind = .path, .forms = "a path without control characters to the Hugging Face token file (pull only)" },
@@ -181,6 +181,7 @@ pub const rules = [_]Rule{
     .{ .name = "TF_MUSE_GLIMMER_CVEC", .scope = .cuda, .kind = .path, .trim = " \t\r\n", .forms = "GGUF v3 control vector path for Muse-Glimmer (unset or blank keeps it off)" },
     .{ .name = "TF_MUSE_GLIMMER_CVEC_SCALE", .scope = .cuda, .kind = .signed_real, .forms = "finite control-vector scale multiplier (default 1.0)" },
     .{ .name = "TF_MUSE_GLIMMER_CVEC_LAYERS", .scope = .cuda, .kind = .path, .trim = " \t\r\n", .forms = "inclusive layer range FIRST:LAST for Muse-Glimmer control vector (default 1:51)" },
+    .{ .name = "TF_MUSE_GLIMMER_NAX_TREE_ATTN", .scope = .metal, .kind = .flag, .forms = "0 or 1 (default 0; 1 enables Metal 4 NAX GQA=16 multi-row tree/linear Split-K attention for Muse-Glimmer EXL3; non-exact; refused before M5 or on non-EXL3)" },
     .{ .name = "TF_Q35_DFLASH_DIRECT_ABSORB", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0)" },
 } ++ @import("environment_metal_idle_hold_rules.zig").rules ++ @import("environment_diffusion_rules.zig").rules;
 
@@ -213,6 +214,8 @@ fn Cases(comptime Case: type) type {
             .{ .name = "TF_MUSE_GLIMMER_CVEC", .raw = "/tmp/vec.gguf", .n = 0 },
             .{ .name = "TF_MUSE_GLIMMER_CVEC_SCALE", .raw = "1.0", .n = @bitCast(@as(f64, 1.0)) },
             .{ .name = "TF_MUSE_GLIMMER_CVEC_LAYERS", .raw = "1:51", .n = 0 },
+            .{ .name = "TF_MUSE_GLIMMER_NAX_TREE_ATTN", .raw = "0", .n = 0 },
+            .{ .name = "TF_MUSE_GLIMMER_NAX_TREE_ATTN", .raw = "1", .n = 1 },
         };
     };
 }
@@ -221,6 +224,8 @@ test "environment: Ling rank and world reject out-of-range values" {
     const e = @import("environment.zig");
     try @import("std").testing.expectError(error.InvalidEnvironment, e.parse("TF_LING_RANK", "2"));
     try @import("std").testing.expectError(error.InvalidEnvironment, e.parse("TF_LING_WORLD", "3"));
+    try @import("std").testing.expectError(error.InvalidEnvironment, e.parse("TF_MUSE_GLIMMER_NAX_TREE_ATTN", "true"));
+    try @import("std").testing.expectError(error.InvalidEnvironment, e.parse("TF_MUSE_GLIMMER_NAX_TREE_ATTN", "2"));
 }
 
 test {

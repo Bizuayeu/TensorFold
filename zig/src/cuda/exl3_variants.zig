@@ -15,9 +15,9 @@ pub fn tileWords(halves: usize) usize {
 /// One compiled kernel: 2 * bits halves, a codebook, and the warps one block runs.
 pub const Variant = struct { halves: u32, codebook: Codebook, warps: u32 };
 
-/// Every instantiation of exl3_linear.cu: every width (whole bits, the mul1 half steps), 2, 4 and 8 warps.
+/// Every instantiation of exl3_linear.cu: whole bits, mul1 half steps, 2.5-bit mcg, and FITQ's three (2, 4, 8 warps).
 pub const variants = blk: {
-    var vs: [99]Variant = undefined;
+    var vs: [102]Variant = undefined;
     var i: usize = 0;
     const counts = [_]u32{ 4, 8, 2 }; // 2 last: the 4- and 8-warp indices stay as they were
     for (counts) |warps| {
@@ -28,13 +28,17 @@ pub const variants = blk: {
                 vs[i] = .{ .halves = halves, .codebook = cb, .warps = warps };
                 i += 1;
             }
-            if (cb != .mul1) continue; // CUDA kernels carry the half steps for mul1 only
+            if (cb != .mul1) continue; // CUDA kernels carry the remaining half steps for mul1 only
             halves = 3;
             while (halves <= 13) : (halves += 2) { // the mul1 half steps, 1.5 to 6.5 bits (format.py's BITS)
                 vs[i] = .{ .halves = halves, .codebook = cb, .warps = warps };
                 i += 1;
             }
         }
+    }
+    for (counts) |warps| {
+        vs[i] = .{ .halves = 5, .codebook = .mcg, .warps = warps };
+        i += 1;
     }
     for (counts) |warps| for ([_]u32{ 8, 12, 16 }) |halves| { // FITQ: 4 bits, 6 bits and plain8
         vs[i] = .{ .halves = fitq + halves, .codebook = .mul1, .warps = warps };

@@ -462,7 +462,10 @@ test "every variant's symbol is its instantiation's name" {
     try std.testing.expectEqualStrings("tf_exl3_linear_8_0_4", symbol(8, .inst3, 4));
     try std.testing.expectEqual(@as(?usize, 5), variantIndex(12, .mul1, 4));
     try std.testing.expectEqual(@as(?usize, 2), variantIndex(6, .mul1, 4));
-    try std.testing.expectEqual(@as(?usize, null), variantIndex(3, .mcg, 4)); // the half steps are mul1's alone
+    try std.testing.expectEqual(@as(?usize, 90), variantIndex(5, .mcg, 4));
+    try std.testing.expectEqual(@as(?usize, 91), variantIndex(5, .mcg, 8));
+    try std.testing.expectEqual(@as(?usize, 92), variantIndex(5, .mcg, 2));
+    try std.testing.expectEqual(@as(?usize, null), variantIndex(3, .mcg, 4)); // other mcg half steps are absent
 }
 
 test "matmul refuses shapes the loader would refuse, before any launch" {

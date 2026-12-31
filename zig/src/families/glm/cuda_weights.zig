@@ -20,9 +20,9 @@ const mul1 = @import("cuda_mul1_load.zig");
 const glue = @import("cuda_glue.zig");
 const tfq6 = @import("cuda_tfq6.zig");
 const Tensor = core.checkpoint.Tensor;
-/// Tensor names' prefix: GLM-5.3-Flash's text model in its multimodal checkpoint, or full GLM-5.3's.
+/// Tensor names' prefix: a text model in its multimodal checkpoint (GLM-5.3-Flash, GLM-5.4), or full GLM-5.3's.
 pub fn prefixOf(c: *const cfg.Config) []const u8 {
-    return if (c.dsa) "model." else "model.language_model.";
+    return if (c.dsa and c.loop.body == 0) "model." else "model.language_model.";
 }
 /// A hyper-connection site: fn bf16 [s (s + 2)][s d], base and scale widened to fp32.
 pub const Hc = struct { fn_w: u64, base: u64, scale: u64 };
@@ -54,6 +54,7 @@ pub const Weights = struct {
     head: projection.Proj = .{ .bf16 = 0 }, // [share.vocab][dims]: bf16, or MXFP8 for the lane
     mtp: ?Mtp = null,
     draft_head: ?@import("cuda_tfq3.zig").DraftHead = null, // standalone draft head when MTP layer is skipped
+    loop_gates: [2]u64 = @splat(0), // GLM-5.4: each loop cycle's gate, [hidden weights | bias] bf16 (cuda_loop)
     rope_inv: u64 = 0, // full GLM-5.3's roped dims' fp32 frequencies, every layer's (cuda_dsa_load)
     tfq3: ?*@import("cuda_tfq3.zig").Store = null,
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
@@ -512,6 +513,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: c
     try L.whole(embedding, .bf16);
     w.embed = try L.put("embed", .{});
     w.norm = try L.norm("norm.weight", .{}, "norm");
+    try @import("cuda_loop.zig").loadGates(&L, io, dir);
     const vocab: formats.Part = .{ .rel = "lm_head", .rows = .{ share.vocab.lo, share.vocab.hi } };
     if (c.exl3_mul1) {
         L.ck = &head_ck;
@@ -523,9 +525,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: c
     switch (mtp_load) {
         .none => {},
         .draft_only => w.draft_head = try @import("cuda_mtp_load.zig").draft(&L, &head_ck),
-        .full => if (c.mtp > 0) {
-            w.mtp = try @import("cuda_mtp_load.zig").load(&L, &head_ck);
-        },
+        .full => w.mtp = if (c.mtp > 0) try @import("cuda_mtp_load.zig").load(&L, &head_ck) else null,
     }
     return w;
 }

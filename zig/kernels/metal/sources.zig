@@ -21,6 +21,8 @@ pub const hy4_flash_route_rows = @embedFile("hy4_flash/route_rows.metal");
 pub const hy4_flash_engram = @embedFile("hy4_flash/engram.metal");
 pub const hy4_flash_affine_experts = @embedFile("hy4_flash/affine_experts.metal");
 pub const hy4_flash_tensor_dispatch = @embedFile("hy4_flash/tensor_dispatch.metal");
+pub const hy4_flash_bf16 = @embedFile("core/bf16_matvec.metal") ++ "\n" ++ @embedFile("hy4_flash/bf16_ops.metal");
+pub const hy4_flash_fitq2 = @embedFile("hy4_flash/fitq2_experts.metal") ++ "\n" ++ @embedFile("hy4_flash/fitq2_experts_gemm.metal");
 
 /// Nemotron's generated kernels (tools/zig/gen_nemotron_kernels.py).
 pub const nemotron = @import("nemotron/kernels.zig");
@@ -554,6 +556,7 @@ pub const muse_glimmer_dflash2 = inlined(@embedFile("muse_glimmer/mg_dflash2.met
 pub const muse_glimmer_dflash2_q8 = inlined(@embedFile("muse_glimmer/mg_dflash2_q8.metal"), "mg_common.h", mg_common_hdr);
 pub const muse_glimmer_tree = inlined(@embedFile("muse_glimmer/mg_tree.metal"), "mg_common.h", mg_common_hdr);
 pub const muse_glimmer_attn_gqa16 = inlined(@embedFile("muse_glimmer/mg_attn_gqa16.metal"), "mg_common.h", mg_common_hdr);
+pub const muse_glimmer_tree_attn_nax = inlined(@embedFile("muse_glimmer/mg_tree_attn_nax.metal"), "mg_common.h", mg_common_hdr);
 pub const muse_glimmer_tree_sample = inlined(@embedFile("muse_glimmer/mg_tree_sample.metal"), "mg_common.h", mg_common_hdr);
 pub const muse_glimmer_attn = inlined(@embedFile("muse_glimmer/mg_attn.metal"), "mg_common.h", mg_common_hdr);
 pub const core_sioq_hi6_lut64 = @embedFile("core/sioq_hi6_lut64.metal");

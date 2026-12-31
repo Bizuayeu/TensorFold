@@ -4,6 +4,58 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- Vulkan: compile Qwen4 shader images with the existing -Dglslang build option (#12751)
+
+- Tools: add double-buffered pinned-RAM MoE expert paging prototype (#12750)
+
+- Tests: update glm-lanes-cover cancellation-count and snapshot-budget expectations (#12726)
+
+- Core page disk: run read-ahead on a dedicated worker thread with writer-generation guarding (#12741)
+
+- Vulkan: cover compute hazards across in-batch buffer transfers (#12720)
+
+- Hunyuan-4 Flash Metal: add FITQ 2.0 routed experts, EXL3 NAX h5 (2.5 bpw), and 4/6-bit MLX affine backbone and DFly2.1 support (#12646)
+
+- GLM CUDA: run a full prompt chunk's TFQ v6 experts in one launch (#12673)
+
+- core(rows_file): stage Linux drop_cache writes through O_DIRECT to avoid page-cache churn (#12740). Thanks to @discochuck.
+
+- qwen4: catalog NVFP4 routed experts and read them past the OS file cache (#11339). Thanks to @ThinkOffApp.
+
+- hip_serve/draft: lossless DFlash-2 HIP kernels, runtime, shortlist widening, and GPU-event calibration (#12448). Thanks to @jayleaton.
+
+- ernie5_5: test that rank 1 keeps an open purpose (#12701).
+
+- vulkan: move Pipeline descriptor ring and cache onto the heap (#12719). Thanks to @ThinkOffApp.
+
+- sessions: carry every NVMe-resident admission entry in the round restore message and touch all held files before trimming spills on full tiers (#12672). Thanks to @Xza85hrf.
+
+- **DeepSeek-V4.1 hybrid rows:** Guard hybrid `max_rows` against `rowtab.seg_max` at boot and cover 17..32-row windows (#12467).
+
+- core(eviction_spill): run spill reads on a dedicated worker ahead of queued writes (#12717). Thanks to @discochuck.
+
+- qwen27 Metal: the token ring holds every stream opened before a round (#12694). Thanks to @Li-Lee.
+
+- hy4_flash(metal): add lossless BF16 backend with opt-in Metal 4 NAX prefill, staged page-cache release via Model.releaseCheckpoint, and verified Apple Silicon parity (#12520). Thanks to @cantkow.
+
+- sessions: separate concurrent restore read workers from background park writes with read-reserved staging, read-first lanes, PageStore mutex serialization, and extent pinning (#12716). Thanks to @discochuck.
+
+- ernie5_5: price verify windows via steadyWindows consecutive-agreement start-up passes with finite positive timing validation (#12693). Thanks to @Bizuayeu.
+
+- windows: resolve explicit dynamic library paths via GetFullPathNameW and load sibling DLLs with LOAD_WITH_ALTERED_SEARCH_PATH while rejecting failed or oversized paths (#12679). Thanks to @kirakkk.
+
+- muse_glimmer(metal): yield between warm prefill chunks via interrupted-prefill snapshots and sample unmasked logits in place without scratch copies (#12705). Thanks to @RahSwe.
+
+- muse_glimmer(metal): add opt-in TF_MUSE_GLIMMER_NAX_TREE_ATTN=1 Metal 4 NAX GQA=16 multi-row tree/linear Split-K attention for EXL3 checkpoints with pre-M5 and non-EXL3 startup refusal (#12514). Thanks to @mrv777.
+
+- vulkan(android): add compile-qwen4-android build step linking standalone vulkan_tf and Vulkan test binary for aarch64 Android API 28 with NDK headers, statx syscall, libdl linkage, and stub-NDK regression tests (#12697). Thanks to @ThinkOffApp.
+
+- qwen4(cuda): unify decode-graph admission checks, expand PLE/frame-rotation gate tests, and add warm w=8 ABBA rerun notes (#12676). Thanks to @discochuck.
+
+- dsv41(metal): opt-in TF_DSV41_EXL3_ROUND=1 computes dense 6/8-bpw mcg EXL3 sums as exact single-rounded IEEE-754 RNE on M5 tensor units with 64-bit limb fallback and row-count invariance across 1..256 rows (#11763). Thanks to @spavlenko.
+
+- hy4_flash(cuda): add lossless BF16 SM12.1 backend and clamped SwiGLU grouped experts (#12521). Thanks to @cantkow.
+
 - hy4_flash(metal): read recent per-token keys during decode and verify (#12277). Thanks to @ajensenwaud.
 
 - dsv41: execution witness at one rank on CUDA, with --confidential (Refs #10687) (#10935). Thanks to @kotevcode.
