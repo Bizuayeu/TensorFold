@@ -5,6 +5,7 @@ const cuda_pdl = @import("cuda_pdl.zig");
 const dsa_block = @import("cuda_dsa_block.zig");
 const index_mod = @import("cuda_index.zig");
 const kv_ranks = @import("cuda_kv_ranks.zig");
+const prof = @import("cuda_prof.zig");
 const sparse = @import("cuda_sparse.zig");
 const config = @import("config.zig");
 
@@ -82,7 +83,9 @@ pub fn select(u: *const kv_ranks.Use, k: dsa_block.Kernels, stream: cuda.Stream,
     const kv4 = k.set.kv4 orelse return error.NoKv4Kernels;
     var g = ix.geom;
     if (g.pool != 1 or g.topk != topk or ix.d != 128 or ix.heads > 32) return error.IndexShape;
+    var stamp = prof.span(k.prof, stream, .index_score);
     try kv4.turnQueries(stream, v.qi, pos, n_rows, ix.heads, g.rope, g.inv);
+    stamp.end();
     g.rope = 0;
     g.inv = 0;
     const cap = c.pk_rows - 2;
@@ -102,21 +105,31 @@ pub fn select(u: *const kv_ranks.Use, k: dsa_block.Kernels, stream: cuda.Stream,
             try shifted(k, stream, pos, @as(i64, @intCast(seen)) - 1 - @as(i64, @intCast(host_pos)), at);
             const scale: f32 = @floatCast(std.math.pow(f64, @floatFromInt(ix.d), -0.5));
             const tiles = if (quick != null) index_mod.score_tiles else @max(index_mod.decodeLoop(n, nb), @min(4, nb / 48));
+            stamp = prof.span(k.prof, stream, .index_score);
             try kv4.scores(stream, v.qi + a * ix.heads * ix.d * 2, v.ikr + (a * (ix.d + ix.heads) + ix.d) * 2, ix.d + ix.heads, pk, v.select.scores, at, n, np, nb, scale, sparse.headScale(ix.heads), ix.heads, 0, 0, tiles);
             try kv_ranks.launch(u.k.hide, stream, n, 32, .{ v.select.scores, pos, cint(a), @as(i64, @intCast(np)), cint(rank), cint(u.world) });
+            stamp.end();
+            stamp = prof.span(k.prof, stream, .index_select);
             try sparse.best(k.set, stream, quick, v.select.scores, picks, np, at, seen, n, v.select, g);
             try kv_ranks.launch(u.k.send, stream, n, 256, .{ v.select.scores, picks, room.sent + rank * n * topk * 8, @as(i64, @intCast(np)), cint(topk), cint(rank), cint(u.world) });
+            stamp.end();
         };
+        stamp = prof.span(k.prof, stream, .token_gather);
         switch (u.from) {
             .nccl => try u.exchange(stream, room.sent, n * topk * 8),
             .local => {},
         }
+        stamp.end();
+        stamp = prof.span(k.prof, stream, .index_select);
         try kv_ranks.launch(u.k.join, stream, 8 * n, 256, .{ room.sent, room.scores, room.names, cint(n), cint(topk), cint(u.world) });
         try shifted(k, stream, pos, @as(i64, @intCast(all)) - @as(i64, @intCast(host_pos)), at); // every row sees all of them
         const quick = if (k.set.index) |x| if (x.takes(n_rows, all, room.scores, 0)) x else null else null;
         try sparse.best(k.set, stream, quick, room.scores, picks, all, at, all, n, v.select, g);
         try kv_ranks.launch(u.k.name, stream, n, 256, .{ picks, room.names, cint(topk), cint(all) });
+        stamp.end();
     }
+    stamp = prof.span(k.prof, stream, .index_select);
+    defer stamp.end();
     try sparse.tokenLists(k.ops, stream, v.select.pools, pos, .{}, n_rows, g, v.tokens, v.counts);
 }
 

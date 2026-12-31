@@ -9,6 +9,7 @@ const fw = @import("cuda_forward.zig");
 const glue = @import("cuda_glue.zig");
 const latent = @import("cuda_latent.zig");
 const pieces_mod = @import("cuda_forward_pieces.zig");
+const prof = @import("cuda_prof.zig");
 const shared = @import("cuda_shared.zig");
 const weights = @import("cuda_weights.zig");
 
@@ -255,6 +256,8 @@ pub fn passed(f: *const fw.Forward, r: fw.Rank, i: usize, lo: usize, hi: usize) 
     if (r.w.layers.len != c.layers or i + 1 < loop.prelude) return; // a cut load ends inside the first cycle
     const at = i + 1 - loop.prelude;
     if (at % loop.body != 0 or at > loop.body * loop.cycles) return;
+    const stamp = prof.span(f.prof, f.stream, .gate);
+    defer stamp.end();
     const cycle = at / loop.body; // the cycles behind the rows
     if (cycle > 0) try gate(f, r, cycle - 1, lo, hi);
     const D = c.hidden * 2;
@@ -280,7 +283,9 @@ fn second(k: dsa_block.Kernels, stream: cuda.Stream, layer: dsa_block.Layer, r: 
         const keys = &g.st.loop.?;
         const set = try keys.at(j - c.loop.prelude, first);
         const own: dsa_block.Caches = .{ .lc = set -% keys.base * keys.row, .ik = 0, .ig = 0, .pk = 0, .pk_rows = 0 };
+        const stamp = prof.span(k.prof, stream, .cache_write);
         try writeOwn(k.set, stream, l, own, v, g.st.pos_dev, g.rows);
+        stamp.end();
         try dsa_block.ropeQueries(k.set, stream, l, v, g.rows, g.st.pos_dev);
         const lists = try listsOf(r, g, j, v);
         if (apart) {
@@ -291,6 +296,8 @@ fn second(k: dsa_block.Kernels, stream: cuda.Stream, layer: dsa_block.Layer, r: 
         try latent.sparseAttentionFormat(k.set, stream, v.qa, first, 0, .{}, v.tokens, v.counts, c.keyWidth() + c.loop.window, v.partials, v.ol, g.rows, l.heads, l.row(), l.scale());
     }
     dsa_block.windowMark(k, stream, .attend);
+    const stamp = prof.span(k.prof, stream, .projections);
+    defer stamp.end();
     try latent.expandV(k.set, stream, s.ol, l.wv, s.vn, rows, l.heads, l.dv, l.lw);
 }
 
@@ -307,9 +314,11 @@ pub fn attendApart(k: dsa_block.Kernels, stream: cuda.Stream, l: dsa_block.Layer
     if (window == 0 or window > 512) return error.BadWindow; // one chunk's keys
     var stored = lists;
     stored.window = 0;
+    const stamp = prof.span(k.prof, stream, .index_select);
     try stored.write(k.ops, stream, rows);
     const tokens = lists.tokens + rows * lists.w * 4;
     try (k.set.kv4 orelse return error.NoKv4Kernels).window(stream, lists.pos, window, tokens, counts, rows);
+    stamp.end();
     if (k.ranks) |*u| if (u.room.turbo != null)
         return @import("cuda_kvt_ranks.zig").listed(u, k, stream, l, first.lc, s, lists.tokens, lists.counts, lists.w, rows, lists.pos, false, .{ .lc = own, .tokens = tokens, .counts = counts, .w = window });
     var named = lists.tokens;

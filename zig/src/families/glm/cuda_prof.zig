@@ -56,7 +56,7 @@ pub const Prof = struct {
     }
 
     pub fn promptCapacity(layers: usize, pieces: usize) usize {
-        return 64 + layers * (64 + 16 * pieces);
+        return 64 + layers * (96 + 16 * pieces);
     }
 
     /// Startup normally makes this storage; the first matching prompt remains the fallback owner.

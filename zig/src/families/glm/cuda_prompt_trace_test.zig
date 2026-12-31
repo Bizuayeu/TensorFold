@@ -197,8 +197,8 @@ test "GLM prompt profile: four startup traces create no events for prompts after
         try t.expectEqual(@as(usize, 64), p.*.?.prompt.?.events.len);
         made += 1;
     }
-    try t.expectEqual(@as(usize, 5104), prof.Prof.promptCapacity(45, 3));
-    try t.expectEqual(@as(usize, 10208), 2 * prof.Prof.promptCapacity(45, 3));
+    try t.expectEqual(@as(usize, 6544), prof.Prof.promptCapacity(45, 3));
+    try t.expectEqual(@as(usize, 13088), 2 * prof.Prof.promptCapacity(45, 3));
     try t.expectEqual(@as(usize, 4 * (prof.max_marks + 1 + 2 * 64)), Fake.count);
     const created = Fake.count;
     Fake.fail = created;

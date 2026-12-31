@@ -6,6 +6,7 @@ const fw = @import("cuda_forward.zig");
 const key_ranks = @import("cuda_key_ranks.zig");
 const kv_ranks = @import("cuda_kv_ranks.zig");
 const latent = @import("cuda_latent.zig");
+const prof = @import("cuda_prof.zig");
 const Config = @import("config.zig").Config;
 
 /// Keys a row reads in bf16, itself the last: by distance alone, so no window's cut or draft changes what it reads.
@@ -175,6 +176,7 @@ pub fn attend(u: *const kv_ranks.Use, k: dsa_block.Kernels, stream: cuda.Stream,
     const room = if (u.room.turbo) |*x| x else return error.KvRanksOneStream;
     const kv4 = k.set.kv4 orelse return error.NoKv4Kernels;
     const dense = dsa_block.denseRows(l, host_pos, rows);
+    const stamp = prof.span(k.prof, stream, .mla);
     var r0: usize = 0;
     while (r0 < dense) : (r0 += part(room)) { // every key a row sees, none of them listed
         const n = @min(part(room), dense - r0);
@@ -187,6 +189,7 @@ pub fn attend(u: *const kv_ranks.Use, k: dsa_block.Kernels, stream: cuda.Stream,
         try nearest(u, room, kv4, stream, qaOf(l, v, r0), p.tiles(nch), 0, n, l);
         try latent.merge(k.set, stream, p.at(0), olOf(l, v, r0), v.dummy, n, l.heads, l.row(), nch + 1, false);
     }
+    stamp.end();
     if (!dsa_block.sparseRows(l, host_pos, rows)) return;
     if (l.index.own) try key_ranks.select(u, k, stream, l, c, v, pos, host_pos, rows);
     dsa_block.windowMark(k, stream, .pick);
@@ -197,9 +200,15 @@ pub fn attend(u: *const kv_ranks.Use, k: dsa_block.Kernels, stream: cuda.Stream,
 pub fn listed(u: *const kv_ranks.Use, k: dsa_block.Kernels, stream: cuda.Stream, l: dsa_block.Layer, lc: u64, v: dsa_block.Scratch, tokens: u64, counts: u64, w: usize, rows: usize, pos: u64, fresh: bool, own: ?Own2) !void {
     const room = if (u.room.turbo) |*x| x else return error.KvRanksOneStream;
     const kv4 = k.set.kv4 orelse return error.NoKv4Kernels;
+    var stamp = prof.span(k.prof, stream, .mla);
     try split(u, room, try kernels(k.set), stream, tokens, counts, w, pos, rows);
+    stamp.end();
+    stamp = prof.span(k.prof, stream, .all_gather);
     try u.gather(stream, lc, tokens, room.far, rows, w, fresh);
+    stamp.end();
     dsa_block.windowMark(k, stream, .fetch);
+    stamp = prof.span(k.prof, stream, .mla);
+    defer stamp.end();
     const nch = latent.chunksFor(w);
     var r0: usize = 0;
     while (r0 < rows) : (r0 += part(room)) {
