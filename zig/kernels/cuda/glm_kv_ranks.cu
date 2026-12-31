@@ -100,10 +100,11 @@ extern "C" __global__ void tf_glm_kvr_pack(const uint32_t* __restrict__ bits, co
   }
 }
 
-// Lists [rows][w] of positions as rows from the cache's first: the head's in place, the rest `shift` rows on, m a rank.
+// Lists [rows][w] of positions as rows from the cache's first: the head's in place, the rest `shift` rows on, m a rank,
+// `step` of them at a time: every rank's first `step`, then every rank's next.
 extern "C" __global__ void tf_glm_kvr_map(const int* __restrict__ tokens, const int* __restrict__ counts, int* __restrict__ out,
                                           int w, int p0, int m, int world, int head, int shift, const uint32_t* bits,
-                                          const int* before, int n_words) {
+                                          const int* before, int n_words, int step) {
   glm_pdl::enter();
   const int64_t row = (int64_t)blockIdx.x * w;
   const int n = counts[blockIdx.x] < w ? counts[blockIdx.x] : w;
@@ -114,9 +115,11 @@ extern "C" __global__ void tf_glm_kvr_map(const int* __restrict__ tokens, const 
       at = shift + world * m + (t - p0);
     } else if (q >= 0) {
       const int k = q % world, word = q >> 5;
-      at = shift + k * m +
-           (bits ? before[k * n_words + word] + __popc(bits[word] & own_bits((int64_t)word * 32, k, world) & ((1u << (q & 31)) - 1u))
-                 : q / world);
+      const int j = bits ? before[k * n_words + word] +
+                               __popc(bits[word] & own_bits((int64_t)word * 32, k, world) & ((1u << (q & 31)) - 1u))
+                         : q / world;
+      const int lo = j / step * step, sent = m - lo < step ? m - lo : step;  // its piece's first row, and a rank's rows in it
+      at = shift + world * lo + k * sent + (j - lo);
     }
     out[row + i] = at;
   }

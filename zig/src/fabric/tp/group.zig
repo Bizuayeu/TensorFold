@@ -132,6 +132,13 @@ pub const Backend = struct {
     }
 };
 
+/// The most bytes a rank sends in one RoCE gather of `c`, agreed by every rank; 0 where NCCL carries them all.
+pub fn carried(c: coll.Collective) usize {
+    if (c.vtable.kind != .group) return 0;
+    const g = Backend.of(c.ptr).group orelse return 0;
+    return if (g.fast) |f| f.max_bytes else 0;
+}
+
 /// The error a family sees for a failed call: the group backend's own underlying error when it kept one, else `e`.
 pub fn underlying(c: coll.Collective, e: Error) anyerror {
     if (c.vtable.kind != .group or (e != error.BackendFailed and e != error.PeerFailed)) return e;

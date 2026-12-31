@@ -34,9 +34,13 @@ pub fn admit(c: *Config, s: @import("cuda_ranks.zig").Settings) !void {
     std.log.info("glm: TF_GLM_KV_RANKS=1, latent rows past {d}{s} on one rank each", .{ head, if (key_ranks.apart(c)) ", and every index key," else "" });
 }
 
-/// Rows a rank's cache holds of a sequence of up to `capacity`.
+/// Rows a rank's cache holds of a sequence of up to `capacity`: past the head whole pairs, as `gather` sends them.
 pub fn localRows(capacity: usize, world: usize) usize {
-    return if (capacity <= head) capacity else head + perRank(capacity, world);
+    return if (capacity <= head) capacity else head + pairs(perRank(capacity, world));
+}
+
+fn pairs(n: usize) usize {
+    return std.mem.alignForward(usize, n, 2);
 }
 
 /// The most rows of positions [head, n) one rank owns: what each sends, a later rank perhaps one short of it.
@@ -142,7 +146,7 @@ pub const Room = struct {
         errdefer buf.free();
         var picks: ?Picks = if (prefill) null else try .init(d, listsOf(c), capacity, world);
         errdefer if (picks) |*p| p.free();
-        var bank: cuda.DeviceBuffer = if (prefill) try .alloc(d, (world * (perRank(capacity, world) + 1) + rows + 1) * row) else .{ .d = d, .ptr = 0, .len = 0, .borrowed = true };
+        var bank: cuda.DeviceBuffer = if (prefill) try .alloc(d, (world * (perRank(capacity, world) + 1) + rows + 2) * row) else .{ .d = d, .ptr = 0, .len = 0, .borrowed = true };
         errdefer bank.free();
         var turbo = try kvt_ranks.Room.init(d, c, rows, prefill, world);
         errdefer if (turbo) |*x| x.free();
@@ -169,12 +173,19 @@ fn picksAlone(at: usize, rows: usize) bool {
     return at > head + 2 * rows * head;
 }
 
-/// The first address from `bank` on that lies whole rows from `lc`, so one list reaches both.
+/// The first address from `bank` on that lies whole rows from `lc`, so one list reaches both, and on 16 bytes if `lc` does.
 fn beside(bank: u64, lc: u64, row: usize) struct { u64, i64 } {
+    const unit = if (row % 16 == 0) row else 2 * row;
     const apart = @as(i64, @intCast(bank)) - @as(i64, @intCast(lc));
-    const past: u64 = @intCast(@mod(apart, @as(i64, @intCast(row))));
-    const to = if (past == 0) bank else bank + (row - past);
+    const past: u64 = @intCast(@mod(apart, @as(i64, @intCast(unit))));
+    const to = if (past == 0) bank else bank + (unit - past);
     return .{ to, @divExact(@as(i64, @intCast(to)) - @as(i64, @intCast(lc)), @as(i64, @intCast(row))) };
+}
+
+/// Of `m` rows of `row` bytes, how many a rank sends at a time: whole pairs up to `cap` bytes, or all (`cap` 0).
+fn pieceRows(m: usize, row: usize, cap: usize) usize {
+    const n = cap / row / 2 * 2;
+    return if (n == 0) m else @min(m, n);
 }
 
 /// One rank's part in one layer's call.
@@ -193,6 +204,7 @@ pub const Use = struct {
     looped: bool,
     caches: [most_ranks][]const dsa_block.Caches = @splat(&.{}), // a rank's, by layer: this process's own, or in one process every rank's
     from: union(enum) { nccl: struct { lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, collective: ?tp.Collective }, local },
+    cap: usize = 0, // the most bytes a rank sends at once by RoCE writes; 0: NCCL carries a prompt chunk's rows whole
     pk: [most_ranks]u64 = @splat(0), // the index keys' caches this process writes and picks from: its own, or in one process every rank's
     poison: bool = false, // the checks': NaN bytes under every gather
     prof: ?*@import("cuda_prof.zig").Prof = null, // a decode window's, for the gather's own parts
@@ -211,7 +223,7 @@ pub const Use = struct {
         const d = stream.d;
         const room = u.room;
         const words = wordsOf(u.at);
-        var m = perRank(u.at, u.world);
+        var m = pairs(perRank(u.at, u.world));
         var bits: u64 = 0;
         var before: u64 = 0;
         if (w > head or rows > room.rows) return error.BadWindow;
@@ -232,6 +244,7 @@ pub const Use = struct {
         };
         const to, const shift = beside(room.bank.ptr, lc, u.row);
         const each = m * u.row;
+        var step = @max(1, m);
         if (to - room.bank.ptr + u.world * each + rows * u.row > room.bank.len) return error.BadWindow;
         const whole = bits == 0 or fresh and u.layer == 0; // else the far part holds rows
         if (u.poison) try d.check(d.api.cuMemsetD8Async(room.bank.ptr, 0xff, if (whole) room.bank.len else u.near(rows), stream.handle), "cuMemsetD8Async");
@@ -240,24 +253,38 @@ pub const Use = struct {
             h.reads -= 1;
             const cp: cuda.abi.Memcpy2D = .{ .src = h.from, .src_pitch = h.step, .dst = to, .dst_pitch = each, .width = each, .height = u.world };
             try d.check(d.api.cuMemcpy2DAsync_v2(&cp, stream.handle), "cuMemcpy2DAsync");
-        } else if (m > 0) switch (u.from) {
+        } else if (bits != 0 and m > 0) switch (u.from) {
             .nccl => |x| {
-                const mine = if (bits != 0) to + u.rank * each else lc + head * u.row;
-                if (bits != 0) try u.pack(stream, bits, before, words, lc, mine, u.rank);
+                const mine = to + u.rank * each;
+                try u.pack(stream, bits, before, words, lc, mine, u.rank);
                 try x.lib.check(x.lib.api.ncclAllGather(mine, to, each, .u8, x.comm, stream.handle), "ncclAllGather");
             },
-            .local => for (u.caches[0..u.world], 0..) |of_rank, r| {
-                const from = of_rank[u.layer].lc;
-                if (bits != 0) try u.pack(stream, bits, before, words, from, to + r * each, r) else try copy(stream, to + r * each, from + head * u.row, each);
-            },
-        };
+            .local => for (u.caches[0..u.world], 0..) |of_rank, r| try u.pack(stream, bits, before, words, of_rank[u.layer].lc, to + r * each, r),
+        } else if (m > 0) {
+            step = pieceRows(m, u.row, u.cap);
+            var lo: usize = 0;
+            while (lo < m) : (lo += step) try u.bring(stream, lc, to + lo * u.world * u.row, lo, @min(step, m - lo));
+        }
         try copy(stream, to + u.world * each, u.win, rows * u.row);
-        try launch(u.k.map, stream, rows, 256, .{ tokens, counts, room.mapped, cint(w), cint(u.at), cint(m), cint(u.world), cint(head), std.math.cast(c_int, shift) orelse return error.KvRanksTooFar, bits, before, cint(words) });
+        try launch(u.k.map, stream, rows, 256, .{ tokens, counts, room.mapped, cint(w), cint(u.at), cint(m), cint(u.world), cint(head), std.math.cast(c_int, shift) orelse return error.KvRanksTooFar, bits, before, cint(words), cint(step) });
+    }
+
+    /// Every rank's rows [lo, lo + n) past the head at `all`, this one's from its cache at `lc`.
+    fn bring(u: *const Use, stream: cuda.Stream, lc: u64, all: u64, lo: usize, n: usize) !void {
+        const from = (head + lo) * u.row;
+        const bytes = n * u.row;
+        switch (u.from) {
+            .nccl => |x| if (u.cap > 0) {
+                const coll = x.collective.?;
+                coll.allGather(lc + from, all, @divExact(bytes, 4), .f32, stream.handle) catch |e| return tp.group.underlying(coll, e);
+            } else try x.lib.check(x.lib.api.ncclAllGather(lc + from, all, bytes, .u8, x.comm, stream.handle), "ncclAllGather"),
+            .local => for (u.caches[0..u.world], 0..) |of_rank, r| try copy(stream, all + r * bytes, of_rank[u.layer].lc + from, bytes),
+        }
     }
 
     /// Bytes of the bank any layer's own gather for this window may take: what lies past them stays through the pass.
     fn near(u: *const Use, rows: usize) usize {
-        return @min(u.room.bank.len, (u.world * (@min(perRank(u.at, u.world), rows * head) + 1) + rows + 2) * u.row);
+        return @min(u.room.bank.len, (u.world * (@min(perRank(u.at, u.world), rows * head) + 1) + rows + 3) * u.row);
     }
 
     /// Every rank's `bytes` (whole 16) at `all`, this one's there already, by the layer sums' own route.
@@ -332,10 +359,12 @@ pub fn of(f: *const fw.Forward, r: fw.Rank, j: usize) !?Use {
         .nccl => |x| {
             u.from = .{ .nccl = .{ .lib = x.lib, .comm = x.comm, .collective = x.collective } };
             u.caches[share.rank] = r.st.caches;
+            if (x.collective) |coll| u.cap = tp.group.carried(coll);
             if (key_ranks.apart(c)) u.pk[share.rank] = r.st.caches[j].pk;
         },
         .local => {
             u.from = .local;
+            if (u.poison) u.cap = 64 << 10; // the checks' short prompts in several pieces
             if (f.ranks.len != share.world) return error.KvRanksOneStream;
             for (f.ranks) |o| {
                 u.caches[o.w.share.rank] = o.st.caches;
@@ -348,15 +377,18 @@ pub fn of(f: *const fw.Forward, r: fw.Rank, j: usize) !?Use {
 
 const t = std.testing;
 
-/// tf_glm_kvr_store's rule on the host, and tf_glm_kvr_map's for a gather of every row.
+/// tf_glm_kvr_store's rule on the host, and tf_glm_kvr_map's for a gather of every row, `step` a rank at a time.
 fn ownRow(p: usize, rank: usize, world: usize) ?usize {
     if (p < head) return p;
     return if ((p - head) % world == rank) head + (p - head) / world else null;
 }
-fn bankRow(p: usize, p0: usize, world: usize) ?usize { // from the bank's first; null: the head's, where it lies
-    const m = perRank(p0, world);
+fn bankRow(p: usize, p0: usize, world: usize, step: usize) ?usize { // from the bank's first; null: the head's, where it lies
+    const m = pairs(perRank(p0, world));
     if (p >= p0) return world * m + (p - p0);
-    return if (p < head) null else (p - head) % world * m + (p - head) / world;
+    if (p < head) return null;
+    const j = (p - head) / world;
+    const lo = j / step * step;
+    return world * lo + (p - head) % world * @min(step, m - lo) + (j - lo);
 }
 
 test "GLM KV thirds: every position lies on one rank past the head, packed, and a bank of any window names each row once" {
@@ -371,28 +403,36 @@ test "GLM KV thirds: every position lies on one rank past the head, packed, and 
                 next += 1;
                 seen[p] += 1;
             };
-            try t.expect(next <= localRows(capacity, world) and next + 1 >= localRows(capacity, world));
+            try t.expect(next <= localRows(capacity, world) and next + 2 >= localRows(capacity, world));
         }
         for (seen, 0..) |n, p| try t.expectEqual(if (p < head) world else 1, n);
     };
     for ([_]usize{ 0, 1, 2040, 2048, 2049, 2050, 2051, 4096, 5003 }) |p0| for ([_]usize{ 1, 9, 2048 }) |rows| {
         const world = 3;
-        const m = perRank(p0, world);
+        const m = pairs(perRank(p0, world));
         const names = try t.allocator.alloc(?usize, world * m + rows);
         defer t.allocator.free(names);
-        @memset(names, null);
-        for (0..p0 + rows) |p| if (bankRow(p, p0, world)) |at| {
-            try t.expect(at < names.len and names[at] == null);
-            names[at] = p;
-        } else try t.expect(p < head and p < p0);
-        for (0..world) |rank| for (0..m) |i| if (names[rank * m + i]) |p| try t.expectEqual(head + i, ownRow(p, rank, world).?); // what each rank sends lands where the lists look
+        for ([_]usize{ 0, 720, 360 * 7, 64 << 10 }) |cap| {
+            const step = @max(1, pieceRows(m, 360, cap));
+            try t.expect(cap == 0 or m == 0 or (step % 2 == 0 and step * 360 <= cap));
+            @memset(names, null);
+            for (0..p0 + rows) |p| if (bankRow(p, p0, world, step)) |at| {
+                try t.expect(at < names.len and names[at] == null);
+                names[at] = p;
+            } else try t.expect(p < head and p < p0);
+            var lo: usize = 0;
+            while (lo < m) : (lo += step) { // what each rank sends lands where the lists look
+                const n = @min(step, m - lo);
+                for (0..world) |rank| for (0..n) |i| if (names[world * lo + rank * n + i]) |p| try t.expectEqual(head + lo + i, ownRow(p, rank, world).?);
+            }
+        }
     };
 }
 
-test "GLM KV thirds: the bank starts whole rows from any cache, either side, within a row of its own first" {
+test "GLM KV thirds: the bank starts whole rows and 16 bytes from any cache, either side, within two rows of its own first" {
     for ([_]usize{ 1152, 360 }) |row| for ([_]u64{ 0x100, 0x500100, 0x6ffff00, 0x8000000, 0x9000100 }) |lc| {
         const to, const shift = beside(0x7000000, lc, row);
-        try t.expect(to >= 0x7000000 and to < 0x7000000 + row);
+        try t.expect(to >= 0x7000000 and to < 0x7000000 + 2 * row and to % 16 == lc % 16);
         try t.expectEqual(@as(i64, @intCast(to)), @as(i64, @intCast(lc)) + shift * @as(i64, @intCast(row)));
     };
     try t.expect(!picksAlone(6144, 1) and picksAlone(6145, 1) and !picksAlone(6145, 2));
