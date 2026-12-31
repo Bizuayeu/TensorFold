@@ -100,8 +100,9 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
       tf_kv_fp4::get_latent(rows + key * tf_kv_fp4::ROW, u, &v.x);
       *reinterpret_cast<uint4*>(kvs + wide<KW>(key, u)) = v;
     }
+    constexpr int wide8 = RW > 0 ? RW / 8 : 1;  // a divisor even where the loop never runs
     for (int idx = t; idx < KT * (RW / 8); idx += blockDim.x) {
-      const int key = idx / (KW / 8 - LW / 8), u = idx % (KW / 8 - LW / 8);
+      const int key = idx / wide8, u = idx % wide8;
       if constexpr (LAT::own) LAT::rope(rows + key * tf_kv_fp4::ROW, u, &v.x);
       else tf_kv_fp4::get_rope(rows + key * tf_kv_fp4::ROW, u, &v.x);
       *reinterpret_cast<uint4*>(kvs + wide<KW>(key, LW / 8 + u)) = v;
