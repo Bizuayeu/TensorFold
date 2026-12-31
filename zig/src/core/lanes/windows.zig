@@ -339,7 +339,6 @@ pub fn allocate(e: *Engine, plans: []Plan) !void {
             @import("kept_probes.zig").keep(p, price, pr.len, plans, counts, trial orelse @import("shared_verify.zig").rowCap(e, plans, explicit), &spare)
         else
             price;
-        if (c > price and e.cfg.priced_windows and plans.len == 1) @import("window_price.zig").selected(e, p.stream, c, if (live) &own else e.cfg.verifyCosts(1));
         if (p.kind == .head) {
             if (sampledProbes(e, p.stream)) p.next_held = try @import("bonus_sample.zig").extra(e, p, c);
             p.stream.granted = price;

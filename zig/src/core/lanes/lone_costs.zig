@@ -243,7 +243,7 @@ pub fn choose(e: anytype, a: std.mem.Allocator, p: anytype, chances: []const f64
         out.trial = drafts + 1;
         p.stream.cost_probe_trial = trial(p.stream, chances, drafts + 1);
     }
-    if (token_rate != null) @import("window_price.zig").selected(e, p.stream, counts[0], &priced);
+    if (token_rate != null) @import("window_price.zig").selected(e, p.stream, &priced);
     return out;
 }
 fn fill(gpa: std.mem.Allocator, own: *?Table, from: Table) !void {

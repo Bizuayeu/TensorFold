@@ -155,7 +155,7 @@ test "a stream alone in a long wait probes sooner once others share its rounds" 
 const Limits = struct { floor: ?f64 = null, tile: u32 = 0, priced: bool = false };
 
 /// Due probes of two drafts in a round whose rows are too dear to grant any: what the allocator does with them.
-fn probed(comptime n: usize, l: Limits) !struct { held: [n]u32, granted: [n]?u32, trial: ?u32, modeled: f64 } {
+fn probed(comptime n: usize, l: Limits) !struct { held: [n]u32, granted: [n]?u32, trial: ?u32, rate: f64 } {
     const costs = [_]lanes.config.Cost{ .{ .width = 1, .ms = 5 }, .{ .width = 2, .ms = 50 }, .{ .width = 3, .ms = 95 }, .{ .width = 8, .ms = 320 } };
     var cfg = try lanes.Config.init(gpa, .{
         .exact_width = 8,
@@ -194,7 +194,9 @@ fn probed(comptime n: usize, l: Limits) !struct { held: [n]u32, granted: [n]?u32
     var held: [n]u32 = undefined;
     var granted: [n]?u32 = undefined;
     for (plans, &held, &granted) |p, *h, *g| h.*, g.* = .{ p.held, p.stream.granted };
-    return .{ .held = held, .granted = granted, .trial = plans[0].cost_probe_rows, .modeled = if (e.priced_states.getPtr(&streams[0])) |x| x.modeled_ms else 0 };
+    const rows = 1 + plans[0].count();
+    if (n == 1) lanes.window_price.observeWindow(&e, plans[0], rows, rows, true); // every row lands
+    return .{ .held = held, .granted = granted, .trial = plans[0].cost_probe_rows, .rate = if (e.priced_states.getPtr(&streams[0])) |x| x.token_rate else 0 };
 }
 
 test "a kept probe stays within the drafts a confidence floor admits, alone and shared" {
@@ -212,5 +214,5 @@ test "a kept probe leaves a lone window's width trial alone, and is recorded at 
     try std.testing.expectEqual(0, trial.held[0]);
     const priced = try probed(1, .{ .priced = true });
     try std.testing.expectEqual(2, priced.held[0]);
-    try std.testing.expectEqual(95, priced.modeled);
+    try std.testing.expectApproxEqRel(3.0 / 95.0, priced.rate, 1e-12);
 }

@@ -5,6 +5,7 @@ const Cost = @import("config.zig").Cost;
 const Stream = @import("stream.zig").Stream;
 const Engine = @import("engine.zig").Engine;
 const fake = @import("fake.zig");
+const grammar = @import("grammar.zig");
 const be = @import("backend.zig");
 const win = @import("windows.zig");
 const price = @import("window_price.zig");
@@ -21,6 +22,9 @@ const Hook = struct {
             p.* = reach;
         }
         return true;
+    }
+    fn branches(_: *anyopaque, _: []u32) anyerror!usize {
+        return 0;
     }
 };
 fn costs(slope: f64) [8]Cost {
@@ -135,7 +139,7 @@ test "priced windows: a block learns from its own rows, not from a grammar's or 
         defer s.deinit(a);
         defer price.release(&r.e, &s);
         _ = try price.probabilities(&r.e, &s, &.{ 0.9, 0.81, 0.729, 0.6561 });
-        price.selected(&r.e, &s, 4, r.cfg.verifyCosts(1)); // four drafts were priced in, `own - 1` of them stayed
+        price.selected(&r.e, &s, r.cfg.verifyCosts(1)); // four drafts were priced in, `own - 1` of them stayed
         var plan: win.Plan = .{ .stream = &s, .position = 3, .kind = .head, .tokens = &.{ 11, 12, 13, 14 } };
         if (hint) plan.hint_from = own else plan.grammar_from = own;
         try @import("block_gain.zig").observe(&r.e, &s, plan, 5, 5, true); // every row landed
@@ -144,6 +148,75 @@ test "priced windows: a block learns from its own rows, not from a grammar's or 
         const rows: f64 = @floatFromInt(own);
         try t.expectApproxEqRel(rows / (9 + rows), state.token_rate, 1e-12);
     };
+}
+
+/// A grammar takes the head's first draft and cuts the others; where it `forces` text, its own rows follow.
+fn cut(live: bool, forces: bool) !void {
+    var r: Round = .{};
+    try r.start(true, 1, live);
+    defer r.finish();
+    Hook.chance = 0.9;
+    r.target.cycle_after = 0;
+    r.target.probe_prompt = 1;
+    r.target.head_accepts = 1;
+    r.target.pattern = &.{ 11, 12, 13, 14, 15, 16, 17, 18, 19 };
+    var seq: grammar.Sequence = .{ .gpa = a, .want = r.target.pattern, .stop = 96 };
+    defer seq.log.deinit(a);
+    var rules = seq.rules();
+    var vt = rules.vtable.*;
+    if (!forces) vt.drafts = Hook.branches;
+    rules.vtable = &vt;
+    var constraint: grammar.Constraint = .init(rules, (fake.vocab + 31) / 32, null);
+    var s = try Stream.init(a, .{ .id = "grammar", .prompt = &.{1}, .max_new = 64, .grammar = &constraint });
+    defer s.deinit(a);
+    try r.e.addStream(&s);
+    defer r.e.release(&s);
+    const held = if (live) r.e.rule.overheadMsAt(1, 0, false) else 0; // a live price holds a round's overhead
+    try r.e.step();
+    try t.expect(s.granted.? >= 2);
+    try t.expectEqual(@as(usize, if (forces) 7 else 1), s.accepted);
+    const state = r.e.priced_states.getPtr(&s).?;
+    try t.expectEqual(1, state.bins.items[0].observations);
+    try t.expectEqual(0, state.bins.items[1].observations);
+    try t.expectApproxEqRel(2 / (11 + held), state.token_rate, 1e-12); // two tokens at two rows' price
+}
+
+test "priced windows: a grammar's cut and its own rows teach no chance, and the rows that stay keep their price" {
+    for ([_]bool{ false, true }) |live| for ([_]bool{ false, true }) |forces| try cut(live, forces);
+}
+
+test "priced windows: a round that priced no block leaves the stream's rate alone" {
+    var r: Round = .{};
+    try r.start(true, 1, false);
+    defer r.finish();
+    var s = try Stream.init(a, .{ .id = "none", .prompt = &.{ 3, 1, 4 }, .max_new = 64 });
+    defer s.deinit(a);
+    defer price.release(&r.e, &s);
+    _ = try price.probabilities(&r.e, &s, &.{ 0.9, 0.81 });
+    price.selected(&r.e, &s, r.cfg.verifyCosts(1));
+    price.observe(&r.e, &s, 2, 2, true);
+    const state = r.e.priced_states.getPtr(&s).?;
+    const rate = state.token_rate;
+    price.observeWindow(&r.e, win.Plan{ .stream = &s, .position = 3, .kind = .copy, .tokens = &.{ 11, 12, 13 }, .grammar_from = 2 }, 4, 4, true);
+    try t.expectEqual(rate, state.token_rate);
+    try t.expectEqual(1, state.bins.items[0].observations);
+}
+
+test "priced windows: an unmodified window keeps its live price" {
+    var r: Round = .{};
+    try r.start(true, 1, true);
+    defer r.finish();
+    Hook.chance = 0.9;
+    r.target.head_accepts = 1;
+    var s = try Stream.init(a, .{ .id = "live", .prompt = &.{1}, .max_new = 64 });
+    defer s.deinit(a);
+    try r.e.addStream(&s);
+    defer r.e.release(&s);
+    try r.e.rule.observeCost(0, 20, false, win.who(&s));
+    try r.e.step();
+    const rows: f64 = @floatFromInt(r.target.last_rows);
+    try t.expect(rows > 1);
+    try t.expectApproxEqRel(2 / (19 + rows), r.e.priced_states.getPtr(&s).?.token_rate, 1e-12);
 }
 
 fn run(on: bool, slope: f64, drafts: bool, sampled: bool) ![]u32 {

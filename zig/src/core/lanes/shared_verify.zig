@@ -40,7 +40,7 @@ pub fn choose(e: *Engine, a: std.mem.Allocator, plans: []const Plan, fixed: []co
         try alloc.allocateDrafts(a, fixed, probs, costs, p.fixed, rowCap(e, plans, explicit), .{ .plain_ms = p.plain, .row_ms = p.row, .token_rate = token_rate, .least_rows = e.rule.row_cost.leastRowsAt(plans.len, bucket, sampled) })
     else
         try alloc.allocateDrafts(a, fixed, probs, costs, overhead, rowCap(e, plans, explicit), .{ .token_rate = token_rate, .row_ms = if (explicit) 0 else e.rule.row_cost.extraMsAt(plans.len, bucket, sampled), .least_rows = if (explicit) 0 else e.rule.row_cost.leastRowsAt(plans.len, bucket, sampled) });
-    if (lone_rate != null) @import("window_price.zig").selected(e, plans[0].stream, counts[0], costs);
+    if (lone_rate != null) @import("window_price.zig").selected(e, plans[0].stream, costs);
     if (shared_rate) |rate| if (try @import("price_log.zig").enabled(e)) {
         var drafts: u64 = 0;
         for (counts) |count| drafts += count;

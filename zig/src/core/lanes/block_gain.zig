@@ -16,8 +16,8 @@ pub fn ask(r: *const depth.Rule, st: *depth.State, most: i64) i64 {
 /// A round that held a block, `path` of its `rows` kept: only the block's own rows teach its chances and its gain.
 pub fn observe(e: anytype, s: anytype, plan: win.Plan, rows: usize, path: usize, may_reject: bool) !void {
     const own = @import("window_cut.zig").ownRows(plan, rows);
-    price.selected(e, s, own - 1, e.cfg.verifyCosts(1)); // a grammar may have cut the drafts that were priced
-    price.observe(e, s, own - 1, @min(own, path) -| 1, may_reject);
+    price.selected(e, s, e.cfg.verifyCosts(1));
+    price.observeWindow(e, plan, rows, path, may_reject);
     try landed(&e.rule, win.who(s), own, path);
 }
 

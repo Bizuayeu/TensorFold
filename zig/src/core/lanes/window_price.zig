@@ -1,12 +1,13 @@
 //! Generic post-block chain probabilities and surplus price state; target verification never reads this state.
 const std = @import("std");
 const Table = @import("table.zig").Table;
-const Bin = struct { predicted: f64 = 0, landed: f64 = 0, latest: f64 = 0, observations: usize = 0 };
+/// One draft's place in a block; `ms`: this round's price of a window whose last draft it is.
+const Bin = struct { predicted: f64 = 0, landed: f64 = 0, latest: f64 = 0, ms: f64 = 0, observations: usize = 0 };
 pub const State = struct {
     bins: std.ArrayList(Bin) = .empty,
     offered: usize = 0,
     token_rate: f64 = 0,
-    modeled_ms: f64 = 0,
+    plain_ms: f64 = 0, // this round's price of the head row alone
     fn deinit(s: *State, a: std.mem.Allocator) void {
         s.bins.deinit(a);
     }
@@ -22,7 +23,7 @@ pub fn probabilities(e: anytype, stream: anytype, raw: []const f64) ![]const f64
     const s = slot.value_ptr;
     while (s.bins.items.len < raw.len) try s.bins.append(e.gpa, .{});
     s.offered = raw.len;
-    s.modeled_ms = 0;
+    s.plain_ms = 0;
     const out = try e.arena.allocator().alloc(f64, raw.len);
     var previous: f64 = 1;
     var reach: f64 = 1;
@@ -30,6 +31,7 @@ pub fn probabilities(e: anytype, stream: anytype, raw: []const f64) ![]const f64
         const cumulative = @min(previous, probability(p));
         const conditional = if (previous > 0) cumulative / previous else 0;
         bin.latest = conditional;
+        bin.ms = 0;
         const factor = (8 + bin.landed) / (8 + bin.predicted);
         reach *= std.math.clamp(conditional * factor, 0, 0.995);
         v.* = reach;
@@ -46,10 +48,17 @@ pub fn tokenRate(e: anytype, stream: anytype, costs: *const Table) ?f64 {
     return @max(1 / plain, s.token_rate);
 }
 
-/// Save the selected verification price before a live observation changes its table.
-pub fn selected(e: anytype, stream: anytype, count: usize, costs: *const Table) void {
+/// Save every width's verification price before a live observation changes its table: the window may yet be cut.
+pub fn selected(e: anytype, stream: anytype, costs: *const Table) void {
     const s = e.priced_states.getPtr(stream) orelse return;
-    s.modeled_ms = costs.get(@intCast(count + 1)) orelse 0;
+    s.plain_ms = costs.get(1) orelse 0;
+    for (s.bins.items[0..s.offered], 2..) |*bin, rows| bin.ms = costs.get(@intCast(rows)) orelse 0;
+}
+
+/// What a window taught: its own rows alone, at their own price, whatever a grammar or a hint cut or added.
+pub fn observeWindow(e: anytype, plan: anytype, rows: usize, path: usize, may_reject: bool) void {
+    const own = @import("window_cut.zig").ownRows(plan, rows);
+    observe(e, plan.stream, own - 1, @min(own, path) -| 1, may_reject);
 }
 
 /// A conditional edge is observed only after its parent landed, and only within the actually verified prefix.
@@ -63,12 +72,13 @@ pub fn observe(e: anytype, stream: anytype, offered: usize, kept: usize, may_rej
         bin.landed = 0.95 * bin.landed + @as(f64, @floatFromInt(@intFromBool(j < accepted)));
         bin.observations += 1;
     }
-    if (s.modeled_ms > 0 and std.math.isFinite(s.modeled_ms)) {
-        const rate = @as(f64, @floatFromInt(accepted + 1)) / s.modeled_ms;
+    const ms = if (n > 0) s.bins.items[n - 1].ms else s.plain_ms;
+    if (ms > 0 and std.math.isFinite(ms)) {
+        const rate = @as(f64, @floatFromInt(accepted + 1)) / ms;
         s.token_rate = if (s.token_rate > 0) s.token_rate + 0.25 * (rate - s.token_rate) else rate;
     }
     s.offered = 0;
-    s.modeled_ms = 0;
+    s.plain_ms = 0;
 }
 pub fn release(e: anytype, stream: anytype) void {
     if (e.priced_states.fetchRemove(stream)) |entry| {
