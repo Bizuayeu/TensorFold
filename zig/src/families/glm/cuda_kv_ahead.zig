@@ -168,7 +168,7 @@ const row = 360;
 const main_s: cuda.abi.Stream = @ptrFromInt(0x10);
 const side_s: cuda.abi.Stream = @ptrFromInt(0x20);
 
-/// Four layer runs at position `at`, each handing the side stream the next's gather; `early` plants it before the exchange.
+/// Four layer runs at `at`, each handing the side stream the next's gather; `early` plants it before the exchange.
 fn walk(at: usize, cap: usize, on: bool, early: bool) !void {
     Log.n = 0;
     var d: cuda.Driver = undefined;
