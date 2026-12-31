@@ -165,6 +165,7 @@ const Fakes = struct {
         f.m = undefined;
         inline for (mla_fields, 201..) |name, i| @field(f.m, name) = .{ .d = &f.d, .handle = @ptrFromInt(i) };
         inline for (.{ "write_fn", "round_fn", "chunks_fn", "key_fn", "query_fn", "scores_fn", "window_fn" }, 501..) |name, i| @field(f.k4, name) = .{ .d = &f.d, .handle = @ptrFromInt(i) };
+        f.k4.turbo = null;
         Launch.n = 0;
     }
 
