@@ -175,6 +175,16 @@ expert's code before any weight is read.
 - Drafts: the model's own MTP layer drafts, and `--drafter` is refused.
 - The BF16 release is refused. `tf-cuda-test` opens such a folder to check the loop, but no kernel reads its routed experts.
 
+## GLM-5.4's TFQ v6 on CUDA
+
+The same engine, within the same limits, serves GLM-5.4 from a folder that keeps the MXFP8 release's `config.json` and
+tensors and holds the routed experts as TFQ v6 files: `moe_L03.tffp6` to `moe_L77.tffp6`, and `moe_L78.tffp6` for the
+MTP layer. `o_proj_L00.tffp6` to `o_proj_L77.tffp6` may hold each layer's `o_proj` too. Expert files marked A8, and
+every `o_proj` file, take their inputs in 8 bits. Without `moe_L03.tffp6` the release is refused: its own routed
+experts, in MXFP8, are not read. A later body layer without its file, or a gap in the `o_proj` files, is refused by
+that layer's name. Without `moe_L78.tffp6` the MTP layer's experts must be in the safetensors as BF16 or NVFP4, unless
+`--no-drafts` leaves that layer unread.
+
 ## GLM-5.3-Flash's float32 tensors on CUDA
 
 The GLM CUDA loader keeps float32 where its kernels read float32: the hyper-connections' bases and scales, KDA's short

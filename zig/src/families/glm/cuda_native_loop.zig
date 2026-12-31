@@ -6,8 +6,8 @@ const ranks = @import("cuda_ranks.zig");
 const env = @import("sys").env;
 
 pub const model_type = @import("config_loop.zig").model_type;
-/// Text in FITQ 2.0: the pack's records name each width. `open` refuses the bf16 release, which only the checks read.
-pub const formats: []const []const u8 = &.{"fitq"};
+/// Text in FITQ 2.0, or in the MXFP8 release with TFQ v6 experts beside it: `open` refuses the others admission takes.
+pub const formats: []const []const u8 = &.{ "fitq", "tfq6" };
 pub const default_context = native.default_context;
 pub const ceiling_switch = native.ceiling_switch;
 pub const raisedCeiling = native.raisedCeiling;
@@ -58,7 +58,7 @@ pub fn explain(ptr: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
         error.LoopSetting => "GLM-5.4 runs each stream alone on whole BF16 KV rows: unset --kv-cache, TF_KV_PAGES and every TF_GLM_* setting for pages, pairs, solo chunks, graphs, shared rounds, batched prompts or packed weights",
         error.LoopReadsText => "GLM-5.4 reads text only on CUDA: serve without --vision",
-        error.LoopFormat => "GLM-5.4 is served on CUDA from a FITQ 2.0 folder: this one is in BF16, whose routed experts no kernel here reads",
+        error.LoopFormat => "GLM-5.4 is served on CUDA from a FITQ 2.0 folder, or from its MXFP8 release with TFQ v6 experts beside it, from moe_L03.tffp6 on: a release's own routed experts are not read",
         error.LoopCutShort => "TF_GLM_LAYERS cuts GLM-5.4 after its loop: give all its layers, or a number up to the loop's end",
         error.SharesNotOnRanks => "GLM-5.4 sums in three shares: serve it on three ranks, or on one that holds all three",
         error.SharesOneRankEach => "GLM-5.4 on one rank runs its three shares in one process: serve without --drafter, --vision, --mtp-confidence, prompt logprobs or structured output, or on three ranks",
