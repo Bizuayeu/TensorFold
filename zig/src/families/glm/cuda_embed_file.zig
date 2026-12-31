@@ -14,6 +14,7 @@ pub const Table = struct {
 
     /// `at` mapped as a table of `row`-byte rows, on a GPU that reads the host's own pages.
     pub fn open(d: *const cuda.Driver, at: safetensors.Location, row: usize) !Table {
+        if (comptime builtin.os.tag == .windows) return error.TableNotReadable; // no mmap
         var shared: c_int = 0;
         var dev: cuda.abi.Device = 0;
         try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
@@ -32,7 +33,7 @@ pub const Table = struct {
     }
 
     pub fn close(t: *Table) void {
-        std.posix.munmap(t.map);
+        if (comptime builtin.os.tag != .windows) std.posix.munmap(t.map);
         t.* = undefined;
     }
 

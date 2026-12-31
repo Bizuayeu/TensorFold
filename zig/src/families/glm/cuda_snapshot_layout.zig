@@ -204,17 +204,17 @@ pub const Plan = struct {
     }
 };
 
-test "resident slots: over divided caches a kept state counts a rank's rows and keys, and the MTP layer's whole" {
+test "resident slots: over divided caches a kept state counts a rank's rows, whole pairs, and keys, and the MTP layer's whole" {
     const t = std.testing;
     var c: Config = undefined;
     c.kv_ranks = true;
     c.kv4 = true;
     c.shares = 3;
     try t.expectEqual(Held{ .latent = 2048, .keys = 683 }, held(&c, 0, 78, 2048, 1));
-    try t.expectEqual(Held{ .latent = 2048 + 683, .keys = 1366 }, held(&c, 77, 78, 4096, 1));
+    try t.expectEqual(Held{ .latent = 2048 + 684, .keys = 1366 }, held(&c, 77, 78, 4096, 1));
     try t.expectEqual(Held{ .latent = 4096, .keys = 4096 }, held(&c, 78, 78, 4096, 1));
     c.kv4 = false; // bf16 index keys stay whole on every rank
-    try t.expectEqual(Held{ .latent = 2048 + 683, .keys = 4096 }, held(&c, 0, 78, 4096, 1));
+    try t.expectEqual(Held{ .latent = 2048 + 684, .keys = 4096 }, held(&c, 0, 78, 4096, 1));
     c.kv_ranks = false;
     try t.expectEqual(Held{ .latent = 4096, .keys = 1024 }, held(&c, 0, 11, 4096, 4));
 }
