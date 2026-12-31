@@ -40,7 +40,6 @@ const switches = [_]Name{
     .{ .name = "TF_GLM_EMBED_FILE" },
     .{ .name = "TF_GLM_KV_RANKS" },
     .{ .name = "TF_GLM_KV_AHEAD" },
-    .{ .name = "TF_GLM_KV_GATHER_AS" },
     .{ .name = "TF_GLM_TFQ3_GROUPED_MOE" },
 };
 const counts = [_][:0]const u8{ "TF_GLM_DFLASH2_LOG", "TF_GLM_DFLASH_MAX_CTX", "TF_GLM_OVN_MLA_FUSEMERGE" };
@@ -52,7 +51,7 @@ const ranks = [_][:0]const u8{ "TF_GLM_RANK", "TF_GLM_WORLD" };
 /// The window GLM may serve past config.json's: GLM's raisedCeiling reads it at the open, after these rows' check.
 const windows = [_][:0]const u8{"TF_GLM_CONTEXT_CEILING"};
 const words = [_][:0]const u8{"TF_GLM_EXPERT_FORM"};
-const added = [_][:0]const u8{ "TF_GLM_INDEX_CUDA", "TF_GLM_INDEX_SPLIT", "TF_GLM_KV_HOST_GIB", "TF_GLM_PREFILL_TRACE", "TF_GLM_KV4", "TF_GLM_KV4_ROUND" };
+const added = [_][:0]const u8{ "TF_GLM_INDEX_CUDA", "TF_GLM_INDEX_SPLIT", "TF_GLM_KV_HOST_GIB", "TF_GLM_PREFILL_TRACE", "TF_GLM_KV4", "TF_GLM_KV4_ROUND", "TF_GLM_KV_GATHER_AS" };
 /// The per-rank KV split switch (its own word list, beside the expert form).
 const splits = [_][:0]const u8{"TF_GLM_KV_SPLIT"};
 

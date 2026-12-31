@@ -181,7 +181,7 @@ fn picksAlone(at: usize, rows: usize) bool {
     return at > head + 2 * rows * head;
 }
 
-/// The first address from `bank` on that lies whole rows from `lc`, so one list reaches both, and on 16 bytes if `lc` does.
+/// The first address from `bank` on whole rows from `lc`, so one list reaches both, and on 16 bytes if `lc` is.
 pub fn beside(bank: u64, lc: u64, row: usize) struct { u64, i64 } {
     const unit = if (row % 16 == 0) row else 2 * row;
     const apart = @as(i64, @intCast(bank)) - @as(i64, @intCast(lc));

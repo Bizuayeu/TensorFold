@@ -1,6 +1,4 @@
-//! TF_GLM_KV_AHEAD=1: a prompt chunk's gather of divided latent rows for the next layer run, behind this one.
-//! Runs take two banks by turns. While the main stream attends one, the side stream brings the next run's rows into the
-//! other: the first turns from the main stream's last gather of a run on, the rest behind the routed experts.
+//! TF_GLM_KV_AHEAD=1: a prompt chunk gathers the next layer run's latent rows into a second bank, behind this run.
 const std = @import("std");
 const cuda = @import("cuda");
 const tp = @import("tp");
@@ -99,7 +97,7 @@ pub const Pass = struct {
         return .{ .f = f, .side = side, .on = on };
     }
 
-    /// Run `i` starts, its walk's gathers on the main stream again: the exchange before it is in. `j`: the next run's layer.
+    /// Run `i` starts, its gathers on the main stream again: the exchange before it is in. `j`: the next run's layer.
     pub fn run(p: *Pass, i: usize, j: ?usize) !void {
         if (!p.on) return;
         p.more = j != null;
@@ -141,7 +139,7 @@ const t = std.testing;
 /// Every call the walk makes, in the order it makes them.
 const Log = struct {
     const Call = struct { kind: enum { gather, record, wait, launch }, s: cuda.abi.Stream, from: u64 = 0, to: u64 = 0, bytes: usize = 0 };
-    var calls: [512]Call = undefined;
+    var calls: [1 << 14]Call = undefined;
     var n: usize = 0;
 
     fn add(c: Call) c_int {
@@ -170,8 +168,7 @@ const row = 360;
 const main_s: cuda.abi.Stream = @ptrFromInt(0x10);
 const side_s: cuda.abi.Stream = @ptrFromInt(0x20);
 
-/// Four layer runs at position `at`: each exchanges its own rows, gathers, attends, and hands the side stream the next.
-/// `early` plants the fault: the next run's gather goes before this run's exchange.
+/// Four layer runs at position `at`, each handing the side stream the next's gather; `early` plants it before the exchange.
 fn walk(at: usize, cap: usize, on: bool, early: bool) !void {
     Log.n = 0;
     var d: cuda.Driver = undefined;
@@ -229,7 +226,6 @@ test "GLM KV thirds: ahead, the next run's rows go once each to the bank this ru
             try t.expect(x.s == main_s);
             plain[i] += x.bytes;
         };
-        if (at > 9000 or cap == 720 and at > 4096) continue; // the log's room
         try walk(at, cap, true, false);
         var brought: [4]usize = @splat(0);
         var next_from: [4]u64 = undefined;

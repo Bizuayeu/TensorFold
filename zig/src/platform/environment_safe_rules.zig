@@ -149,6 +149,8 @@ pub const rules = [_]Rule{
     .{ .name = "TF_GLM_KV4", .scope = .glm, .kind = .word, .words = &.{ "0", "1", "tfq4.5" }, .forms = "0, 1 or tfq4.5 (1 keeps full GLM's latent cache rows in 4 bits, tfq4.5 as TFQ v6 turbo rows over the ranks; unset or blank keeps bf16)" },
     .{ .name = "TF_GLM_KV4_ROUND", .scope = .glm, .kind = .word, .words = &.{ "0", "1", "tfq4.5", "tfq5", "tfq5.5" }, .forms = "0, 1, tfq4.5, tfq5 or tfq5.5 (1 keeps bf16 rows holding what TF_GLM_KV4's read back, tfq.. what TFQ v6 rows of that rate would, to measure the loss)" },
     .{ .name = "TF_GLM_KV_RANKS", .scope = .glm, .kind = .flag, .forms = "0 or 1 (1 puts one sequence's latent rows over full GLM's ranks; unset or blank keeps them on every rank)" },
+    .{ .name = "TF_GLM_KV_AHEAD", .scope = .glm, .kind = .flag, .forms = "0 or 1 (1 gathers a prompt chunk's divided rows for the next layer run behind this one; unset or blank gathers them in turn)" },
+    .{ .name = "TF_GLM_KV_GATHER_AS", .scope = .glm, .kind = .u32, .multiple = 1024, .max = 1 << 24, .forms = "a position in whole 1,024s up to 16777216, whose gathers a prompt chunk makes at least, for timing (0, unset or blank: its own)" },
     .{ .name = "TF_GLM_EMBED_FILE", .scope = .glm, .kind = .flag, .forms = "0 or 1 (1 leaves the bf16 token table in its checkpoint file for the GPU to read there; unset or blank loads it)" },
     .{ .name = "TF_GLM_DSA_COLUMNS", .scope = .glm, .kind = .flag, .forms = "0 or 1 (1 shards DSA output columns: Flash's BF16 or MXFP8 q_a|kv_a and BF16 indexer.qb over exactly two tiled ranks, full GLM's q_a|kv_a over exactly three; unset or blank keeps replicated weights)" },
     .{ .name = "TF_GLM_KEPT_SLOT", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 1)" },

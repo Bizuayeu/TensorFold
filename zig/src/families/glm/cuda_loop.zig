@@ -203,7 +203,7 @@ pub fn whole(f: *const fw.Forward, R: usize) !void {
     if (pf) |p| try p.join(f.stream);
 }
 
-/// A prompt chunk's passes with their exchanges in row pieces, as Forward.pieced's; the same kernels and bits as whole's.
+/// A prompt chunk's passes with their exchanges in row pieces, as Forward.pieced's; whole's kernels and bits.
 pub fn pieced(f: *const fw.Forward, p: *const pieces_mod.Pieces, R: usize, cut: []const [2]usize) !void {
     try begin(f, R);
     var ahead = kv_ahead.Pass.begin(f, p.side);

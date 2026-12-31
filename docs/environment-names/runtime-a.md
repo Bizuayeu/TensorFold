@@ -200,6 +200,8 @@ See the [inventory](../environment-names.md) for scopes and auditing.
 | `TF_GLM_KEYED_DRAFTS` | release, tool, test | other |
 | `TF_GLM_KV4` | release, tool, test | other |
 | `TF_GLM_KV4_ROUND` | release, tool, test | other |
+| `TF_GLM_KV_AHEAD` | release, tool, test | other |
+| `TF_GLM_KV_GATHER_AS` | release, tool, test | other |
 | `TF_GLM_KV_HOST` | release, tool, test | other |
 | `TF_GLM_KV_HOST_GIB` | release, tool, test | other |
 | `TF_GLM_KV_HOST_SHARED` | release, tool, test | other |

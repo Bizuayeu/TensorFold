@@ -142,8 +142,7 @@ pub fn carried(c: coll.Collective) usize {
     return if (g.fast) |f| f.max_bytes else 0;
 }
 
-/// From here on the gathers of `c` go on `s`, which waits for the last of them (RoCE numbers its gathers as the GPU runs
-/// them, so two streams at once would number them differently on each rank). Null: no turns.
+/// From here on `c` gathers on `s` alone: RoCE numbers gathers as the GPU runs them, on every rank alike. Null: no turns.
 pub fn handOver(c: coll.Collective, s: ?cuda.Stream) void {
     if (c.vtable.kind == .group) Backend.of(c.ptr).turn = if (s) |x| .{ .s = x.handle } else null;
 }
