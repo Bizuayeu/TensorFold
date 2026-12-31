@@ -79,6 +79,7 @@ pub fn explain(err: anyerror) ?[]const u8 {
         error.KvRanksNeedFullGlm => "TF_GLM_KV_RANKS puts full GLM's latent rows (576 values, an index key a row) over its ranks: unset it for other models",
         error.KvRanksAlone => "TF_GLM_KV_RANKS goes without --kv-cache fp8, TF_KV_PAGES, TF_GLM_KV_SPLIT, TF_GLM_KV_HOST, TF_GLM_GRAPHS and TF_GLM_PROMPT_PAIR=1: unset them",
         error.KvRanksOneStream => "TF_GLM_KV_RANKS serves one stream at a time for now: --parallel 1",
+        error.KvAheadNeedsRanks => "TF_GLM_KV_AHEAD and TF_GLM_KV_GATHER_AS are for GLM-5.4's rows over the ranks: set TF_GLM_KV_RANKS=1 too, or unset them",
         error.KvtNeedsRanks => "TF_GLM_KV4=tfq4.5 stores rows over the ranks: set TF_GLM_KV_RANKS=1 too",
         error.KvRanksLists, error.KvRanksTooFar => "TF_GLM_KV_RANKS lost track of a window's rows: unset it, and report this",
         error.KvRanksKeepNoStates => "TF_GLM_KV_RANKS keeps a prompt's state in its slot alone: leave TF_GLM_KEPT_SLOT on, or serve with --prompt-cache-gib 0",

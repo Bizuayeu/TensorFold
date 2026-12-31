@@ -40,6 +40,8 @@ pub const Config = struct {
     oproj: bool = false, // o_proj from cuda_oproj.zig's shards beside the checkpoint
     kvt: bool = false, // TF_GLM_KV4=tfq4.5: a backbone layer's are cuda_kvt_ranks.zig's, of the same bytes
     kv_ranks: bool = false, // TF_GLM_KV_RANKS: a rank's cache holds cuda_kv_ranks.zig's part of a sequence's latent rows
+    kv_ahead: bool = false, // TF_GLM_KV_AHEAD: a prompt chunk's gather of them for the next layer run goes behind this one
+    kv_gather_as: usize = 0, // TF_GLM_KV_GATHER_AS: a prompt chunk gathers at least the rows it would at this position
     tfq_align: bool = false, // 128-aligned TP splits on dense/moe/shared/vocab for TFQ3/TFQ4/TFQ5 checkpoints
     eps: f32 = 1e-5,
     dense_layers: u32 = 3,

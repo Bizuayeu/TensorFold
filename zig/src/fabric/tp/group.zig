@@ -19,6 +19,8 @@ pub const Backend = struct {
     /// The group that owns `comm` from the start (aborts go through it); null: the caller owns it and aborts it.
     owner: ?*cuda.tp_group.Group = null,
     aborted: std.atomic.Value(bool) = .init(false),
+    /// Where two streams gather by turns (handOver): the one whose turn it is. Null: any.
+    turn: ?struct { s: coll.Stream } = null,
     /// The underlying error of the calling thread's last failed call (`Error` is a fixed set; the family reads this).
     last: ?anyerror = null,
 
@@ -83,6 +85,7 @@ pub const Backend = struct {
     fn allGather(ptr: *anyopaque, s: DevicePtr, r: DevicePtr, count: usize, t: DType, st: coll.Stream) Error!void {
         const b = of(ptr);
         try b.live();
+        if (b.turn) |x| if (x.s != st) return b.failed(error.GatherOutOfTurn);
         if (b.group) |g| return g.allGather(b.stream(st), s, r, count * t.size()) catch |e| b.failed(e);
         return b.nccl(b.lib.api.ncclAllGather(s, r, count, nccl_backend.dataType(t), b.comm, st), "ncclAllGather");
     }
@@ -137,6 +140,12 @@ pub fn carried(c: coll.Collective) usize {
     if (c.vtable.kind != .group) return 0;
     const g = Backend.of(c.ptr).group orelse return 0;
     return if (g.fast) |f| f.max_bytes else 0;
+}
+
+/// From here on the gathers of `c` go on `s`, which waits for the last of them (RoCE numbers its gathers as the GPU runs
+/// them, so two streams at once would number them differently on each rank). Null: no turns.
+pub fn handOver(c: coll.Collective, s: ?cuda.Stream) void {
+    if (c.vtable.kind == .group) Backend.of(c.ptr).turn = if (s) |x| .{ .s = x.handle } else null;
 }
 
 /// The error a family sees for a failed call: the group backend's own underlying error when it kept one, else `e`.
@@ -243,6 +252,22 @@ test "with a group, a gather takes its size rule: the wire when it fits, else NC
     Fake.fail = true;
     try testing.expectError(error.PeerFailed, c.check());
     try testing.expectEqual(@as(?anyerror, error.PeerFailed), b.last);
+}
+
+test "two streams gather by turns: the other's call is refused before it reaches the wire" {
+    Fake.reset();
+    const lib = fakeLib();
+    var b: Backend = .{ .d = undefined, .lib = &lib, .comm = null, .rank = 0, .world = 3 };
+    const c = b.collective();
+    const other: coll.Stream = @ptrFromInt(0x6);
+    handOver(c, .{ .d = undefined, .handle = other });
+    try testing.expectError(error.BackendFailed, c.allGather(0x100, 0x200, 4, .f32, test_stream));
+    try testing.expectEqual(@as(?anyerror, error.GatherOutOfTurn), b.last);
+    try testing.expectEqual(@as(usize, 0), Fake.n);
+    try c.allGather(0x100, 0x200, 4, .f32, other);
+    handOver(c, null);
+    try c.allGather(0x100, 0x200, 4, .f32, test_stream);
+    try testing.expectEqual(@as(usize, 2), Fake.n);
 }
 
 test "a failing call keeps its own error; sums, exchanges and barriers are refused" {

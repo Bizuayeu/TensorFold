@@ -34,6 +34,8 @@ pub const Settings = struct {
     kv4_round: bool = false, // TF_GLM_KV4_ROUND=1: bf16 rows holding what 4-bit ones read back, to measure them
     kvt: bool = false, // TF_GLM_KV4=tfq4.5: they are TFQ v6 turbo rows (cuda_kvt_ranks.zig)
     kv_ranks: bool = false, // TF_GLM_KV_RANKS=1: one sequence's latent rows over the ranks (cuda_kv_ranks.zig)
+    kv_ahead: bool = false, // TF_GLM_KV_AHEAD=1: a prompt chunk's gather of them behind the layer run before (cuda_kv_ahead.zig)
+    kv_gather_as: u32 = 0, // TF_GLM_KV_GATHER_AS: a prompt chunk gathers as many as at this position, to time a long prompt's
     kvt_rate: u8 = 0, // TF_GLM_KV4_ROUND=tfq4.5, tfq5 or tfq5.5: twice the bits, its rounding by TFQ v6 rows (cuda_kvt.zig)
     loop_apart: bool = false, // the checks': GLM-5.4's second cycle as TF_GLM_KV4 and TF_GLM_KV_RANKS run it (no variable sets it)
     kv_ranks_poison: bool = false, // the checks': NaN bytes under every gather of them (no variable sets it)
@@ -171,6 +173,14 @@ pub const Settings = struct {
             s.kvt_rate = rate;
         } else try readFlag(v, &s.kv4_round, "TF_GLM_KV4_ROUND: 0, 1, tfq4.5, tfq5 or tfq5.5", problem);
         if (get("TF_GLM_KV_RANKS")) |v| try readFlag(v, &s.kv_ranks, "TF_GLM_KV_RANKS: 0 or 1", problem);
+        if (get("TF_GLM_KV_AHEAD")) |v| try readFlag(v, &s.kv_ahead, "TF_GLM_KV_AHEAD: 0 or 1", problem);
+        if (get("TF_GLM_KV_GATHER_AS")) |v| {
+            s.kv_gather_as = std.fmt.parseInt(u32, v, 10) catch 1;
+            if (s.kv_gather_as % 1024 != 0 or s.kv_gather_as > 1 << 24) {
+                problem.* = "TF_GLM_KV_GATHER_AS: a position, in whole 1,024s, or 0";
+                return error.BadSetting;
+            }
+        }
         if (get("TF_GLM_EMBED_FILE")) |v| try readFlag(v, &s.embed_file, "TF_GLM_EMBED_FILE: 0 or 1", problem);
         if (get("TF_GLM_DSA_COLUMNS")) |v| try readFlag(v, &s.dsa_columns, "TF_GLM_DSA_COLUMNS: 0 or 1", problem);
         if (get("TF_GLM_OVERLAP_PIECES")) |v| {
@@ -317,7 +327,7 @@ pub const Fingerprint = extern struct {
     world: u32,
     rank: u32,
     kv8: u32 = 0,
-    kv4: u32 = 0, // TF_GLM_KV4 (1) or TF_GLM_KV4_ROUND (2), and TF_GLM_KV_RANKS (4)
+    kv4: u32 = 0, // TF_GLM_KV4 (1) or TF_GLM_KV4_ROUND (2), TF_GLM_KV_RANKS (4), _AHEAD and _GATHER_AS
     pages: u32 = 0, // TF_KV_PAGES: the engine's own sequence is made on pages at init, so every rank pages alike
     kv_split: u32 = 0, // TF_GLM_KV_SPLIT: rank 0 books owner classes and every rank checks the ids it sends
     prompt_fixed_k: u32,
@@ -377,7 +387,7 @@ pub const Fingerprint = extern struct {
     ) Fingerprint {
         const f: Fingerprint = .{
             .kv8 = @intFromBool(s.kv8),
-            .kv4 = @as(u32, @intFromBool(s.kv4)) | @as(u32, @intFromBool(s.kv4_round)) << 1 | @as(u32, @intFromBool(s.kv_ranks)) << 2 | @as(u32, @intFromBool(s.kvt)) << 3 | @as(u32, s.kvt_rate) << 8,
+            .kv4 = @as(u32, @intFromBool(s.kv4)) | @as(u32, @intFromBool(s.kv4_round)) << 1 | @as(u32, @intFromBool(s.kv_ranks)) << 2 | @as(u32, @intFromBool(s.kvt)) << 3 | @as(u32, @intFromBool(s.kv_ahead)) << 4 | @as(u32, s.kvt_rate) << 8 | (s.kv_gather_as >> 10) << 16,
             .pages = @intFromBool(s.pages),
             .kv_split = @intFromBool(s.kv_split),
             .world = @intCast(world),

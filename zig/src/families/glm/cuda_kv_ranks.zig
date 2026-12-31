@@ -6,6 +6,7 @@ const dsa_block = @import("cuda_dsa_block.zig");
 const fw = @import("cuda_forward.zig");
 const glue = @import("cuda_glue.zig");
 const key_ranks = @import("cuda_key_ranks.zig");
+const kv_ahead = @import("cuda_kv_ahead.zig");
 const kvt_ranks = @import("cuda_kvt_ranks.zig");
 const config = @import("config.zig");
 const Config = config.Config;
@@ -27,10 +28,13 @@ pub const most_ranks = 3;
 
 /// The settings a cache over the ranks goes with, or an error naming why not.
 pub fn admit(c: *Config, s: @import("cuda_ranks.zig").Settings) !void {
+    if ((s.kv_ahead or s.kv_gather_as > 0) and (!s.kv_ranks or c.loop.body == 0)) return error.KvAheadNeedsRanks;
     if (!s.kv_ranks) return;
     if (!c.dsa or c.kpool != 1 or c.keyWidth() > head or c.latentRow() != 576) return error.KvRanksNeedFullGlm;
     if (s.kv8 or s.pages or s.kv_split or s.kv_host != 0 or s.graphs or s.pair) return error.KvRanksAlone;
     c.kv_ranks = true;
+    c.kv_ahead = s.kv_ahead;
+    c.kv_gather_as = s.kv_gather_as;
     std.log.info("glm: TF_GLM_KV_RANKS=1, latent rows past {d}{s} on one rank each", .{ head, if (key_ranks.apart(c)) ", and every index key," else "" });
 }
 
@@ -137,6 +141,7 @@ pub const Room = struct {
     rows: usize,
     keys: ?key_ranks.Room = null, // where the index keys lie apart too
     turbo: ?kvt_ranks.Room = null, // TF_GLM_KV4=tfq4.5's
+    ahead: ?kv_ahead.Room = null, // TF_GLM_KV_AHEAD's second bank
     picks: ?Picks = null, // a decode's: it gathers the rows its lists name; a prompt chunk every row before it
 
     pub fn init(d: *const cuda.Driver, c: *const Config, rows: usize, prefill: bool, capacity: usize, world: usize) !?Room {
@@ -150,7 +155,9 @@ pub const Room = struct {
         errdefer bank.free();
         var turbo = try kvt_ranks.Room.init(d, c, rows, prefill, world);
         errdefer if (turbo) |*x| x.free();
-        return .{ .turbo = turbo, .keys = try key_ranks.Room.init(d, c, rows, capacity, world), .buf = buf, .bank = bank, .mapped = buf.ptr, .win = buf.ptr + rows * head * 4, .rows = rows, .picks = picks };
+        var ahead: ?kv_ahead.Room = if (prefill and c.kv_ahead) try .init(d, bank.len) else null;
+        errdefer if (ahead) |*x| x.free();
+        return .{ .turbo = turbo, .ahead = ahead, .keys = try key_ranks.Room.init(d, c, rows, capacity, world), .buf = buf, .bank = bank, .mapped = buf.ptr, .win = buf.ptr + rows * head * 4, .rows = rows, .picks = picks };
     }
 
     /// The prompt buffers' bank for a decode's windows: one stream runs both, a pass at a time.
@@ -161,6 +168,7 @@ pub const Room = struct {
 
     pub fn free(r: *Room) void {
         if (r.picks) |*p| p.free();
+        if (r.ahead) |*x| x.free();
         if (r.keys) |*x| x.buf.free();
         if (r.turbo) |*x| x.free();
         r.buf.free();
@@ -174,7 +182,7 @@ fn picksAlone(at: usize, rows: usize) bool {
 }
 
 /// The first address from `bank` on that lies whole rows from `lc`, so one list reaches both, and on 16 bytes if `lc` does.
-fn beside(bank: u64, lc: u64, row: usize) struct { u64, i64 } {
+pub fn beside(bank: u64, lc: u64, row: usize) struct { u64, i64 } {
     const unit = if (row % 16 == 0) row else 2 * row;
     const apart = @as(i64, @intCast(bank)) - @as(i64, @intCast(lc));
     const past: u64 = @intCast(@mod(apart, @as(i64, @intCast(unit))));
@@ -208,6 +216,8 @@ pub const Use = struct {
     pk: [most_ranks]u64 = @splat(0), // the index keys' caches this process writes and picks from: its own, or in one process every rank's
     poison: bool = false, // the checks': NaN bytes under every gather
     prof: ?*@import("cuda_prof.zig").Prof = null, // a decode window's, for the gather's own parts
+    least: usize = 0, // rows a rank sends of a prompt chunk's, at least
+    next: ?*const kv_ahead.Ahead = null, // the next layer run's gather, to send once this one's is in
 
     /// The window's latent rows as stored: kept whole here, and the head's and this rank's own into its cache.
     pub fn write(u: *const Use, set: glue.Set, stream: cuda.Stream, l: dsa_block.Layer, c: dsa_block.Caches, s: dsa_block.Scratch, pos: u64, rows: usize) !void {
@@ -242,12 +252,15 @@ pub const Use = struct {
             if (p.at[u.list] != u.at) return error.KvRanksLists; // another window's
             m = p.most[u.list];
         };
-        const to, const shift = beside(room.bank.ptr, lc, u.row);
+        if (room.picks == null and m > 0) m = @max(m, u.least);
+        const bank = if (room.ahead) |*x| x.now(room.bank) else room.bank;
+        const to, const shift = beside(bank.ptr, lc, u.row);
         const each = m * u.row;
         var step = @max(1, m);
-        if (to - room.bank.ptr + u.world * each + rows * u.row > room.bank.len) return error.BadWindow;
+        if (to - bank.ptr + u.world * each + rows * u.row > bank.len) return error.BadWindow;
         const whole = bits == 0 or fresh and u.layer == 0; // else the far part holds rows
-        if (u.poison) try d.check(d.api.cuMemsetD8Async(room.bank.ptr, 0xff, if (whole) room.bank.len else u.near(rows), stream.handle), "cuMemsetD8Async");
+        const sent = if (room.ahead) |*x| x.took(lc, u.at) else false;
+        if (u.poison and !sent) try d.check(d.api.cuMemsetD8Async(bank.ptr, 0xff, if (whole) bank.len else u.near(rows), stream.handle), "cuMemsetD8Async");
         if (bits != 0 and m > 0 and try u.ahead(stream, bits, before, words, m, rows, fresh)) {
             const h = &room.picks.?.held[u.layer];
             h.reads -= 1;
@@ -262,11 +275,26 @@ pub const Use = struct {
             .local => for (u.caches[0..u.world], 0..) |of_rank, r| try u.pack(stream, bits, before, words, of_rank[u.layer].lc, to + r * each, r),
         } else if (m > 0) {
             step = pieceRows(m, u.row, u.cap);
-            var lo: usize = 0;
-            while (lo < m) : (lo += step) try u.bring(stream, lc, to + lo * u.world * u.row, lo, @min(step, m - lo));
+            if (!sent) try u.pieces(stream, lc, to, m, 0, std.math.maxInt(usize));
         }
         try copy(stream, to + u.world * each, u.win, rows * u.row);
         try launch(u.k.map, stream, rows, 256, .{ tokens, counts, room.mapped, cint(w), cint(u.at), cint(m), cint(u.world), cint(head), std.math.cast(c_int, shift) orelse return error.KvRanksTooFar, bits, before, cint(words), cint(step) });
+        if (u.next) |x| try x.front(stream);
+    }
+
+    /// Rows a rank sends for a prompt chunk's window, and how many turns that takes.
+    pub fn turns(u: *const Use) struct { rows: usize, n: usize } {
+        const m = pairs(perRank(u.at, u.world));
+        if (m == 0) return .{ .rows = 0, .n = 0 };
+        const most = @max(m, u.least);
+        return .{ .rows = most, .n = std.math.divCeil(usize, most, pieceRows(most, u.row, u.cap)) catch unreachable };
+    }
+
+    /// Turns [from, until) of a prompt chunk's `m` rows a rank, into the bank at `to`.
+    pub fn pieces(u: *const Use, stream: cuda.Stream, lc: u64, to: u64, m: usize, from: usize, until: usize) !void {
+        const step = pieceRows(m, u.row, u.cap);
+        var i = from;
+        while (i < until and i * step < m) : (i += 1) try u.bring(stream, lc, to + i * step * u.world * u.row, i * step, @min(step, m - i * step));
     }
 
     /// Every rank's rows [lo, lo + n) past the head at `all`, this one's from its cache at `lc`.
@@ -354,7 +382,8 @@ pub fn of(f: *const fw.Forward, r: fw.Rank, j: usize) !?Use {
     const row = c.latentRowBytes(false);
     const looped = j >= c.loop.prelude and j < c.loop.prelude + c.loop.body;
     const slot = if (looped) j - c.loop.prelude + 1 else 0;
-    var u: Use = .{ .k = if (f.m.kv_ranks) |*k| k else return error.BuiltWithoutKernels, .room = room, .rank = share.rank, .world = share.world, .row = row, .at = r.st.pos, .win = room.win + slot * room.rows * row, .slot = slot, .list = listOf(c, j), .layer = j, .run = runOf(c, j, @min(c.layers, r.w.layers.len)), .looped = looped, .from = undefined, .poison = f.m.kv_ranks_poison, .prof = if (r.b.prefill) null else f.prof };
+    const least = if (c.kv_gather_as > 0) @min(pairs(perRank(c.kv_gather_as, share.world)), (room.bank.len / row - room.rows - 2) / share.world - 1) / 2 * 2 else 0;
+    var u: Use = .{ .k = if (f.m.kv_ranks) |*k| k else return error.BuiltWithoutKernels, .room = room, .rank = share.rank, .world = share.world, .row = row, .least = least, .at = r.st.pos, .win = room.win + slot * room.rows * row, .slot = slot, .list = listOf(c, j), .layer = j, .run = runOf(c, j, @min(c.layers, r.w.layers.len)), .looped = looped, .from = undefined, .poison = f.m.kv_ranks_poison, .prof = if (r.b.prefill) null else f.prof };
     switch (f.exchange) {
         .nccl => |x| {
             u.from = .{ .nccl = .{ .lib = x.lib, .comm = x.comm, .collective = x.collective } };

@@ -7,6 +7,7 @@ const cfg = @import("config.zig");
 const dsa_block = @import("cuda_dsa_block.zig");
 const fw = @import("cuda_forward.zig");
 const glue = @import("cuda_glue.zig");
+const kv_ahead = @import("cuda_kv_ahead.zig");
 const latent = @import("cuda_latent.zig");
 const pieces_mod = @import("cuda_forward_pieces.zig");
 const prof = @import("cuda_prof.zig");
@@ -178,7 +179,7 @@ pub fn whole(f: *const fw.Forward, R: usize) !void {
         for (f.ranks) |r| {
             const l = r.w.layers[j];
             try f.pre(r, l.attn_hc, l.in_norm, R);
-            try attend(f, r, @intCast(i), R);
+            try attend(f, r, @intCast(i), R, null);
             try dsa_block.fill(f.set(), f.stream, l.mixer.mla, r.b.dsa, 0, R, fw.Forward.slot(r, R));
         }
         if (f.prof) |p| p.mark(f.stream, .mla);
@@ -205,12 +206,17 @@ pub fn whole(f: *const fw.Forward, R: usize) !void {
 /// A prompt chunk's passes with their exchanges in row pieces, as Forward.pieced's; the same kernels and bits as whole's.
 pub fn pieced(f: *const fw.Forward, p: *const pieces_mod.Pieces, R: usize, cut: []const [2]usize) !void {
     try begin(f, R);
+    var ahead = kv_ahead.Pass.begin(f, p.side);
+    defer ahead.end();
     for (f.ranks) |r| try f.pre(r, r.w.layers[0].attn_hc, r.w.layers[0].in_norm, R);
-    for (0..pieces_mod.passes(f)) |i| {
+    const passes = pieces_mod.passes(f);
+    for (0..passes) |i| {
         const j = pieces_mod.layerOf(f, i);
-        for (f.ranks) |r| try attend(f, r, @intCast(i), R);
+        try ahead.run(i, if (i + 1 < passes) pieces_mod.layerOf(f, i + 1) else null);
+        for (f.ranks, 0..) |r, k| try attend(f, r, @intCast(i), R, ahead.of(k));
         try pieces_mod.exchangePieces(f, p, i, .mixer, cut);
         try pieces_mod.gluePieces(f, p, i, .mixer, cut);
+        try ahead.back();
         for (f.ranks) |r| try f.ffn(r, r.w.layers[j], R, null);
         try pieces_mod.exchangePieces(f, p, i, .ffn, cut);
         try pieces_mod.gluePieces(f, p, i, .ffn, cut);
@@ -235,12 +241,13 @@ fn begin(f: *const fw.Forward, R: usize) !void {
 }
 
 /// Pass `i`'s attention on the normed rows, up to its out_proj.
-fn attend(f: *const fw.Forward, r: fw.Rank, i: u32, R: usize) !void {
+fn attend(f: *const fw.Forward, r: fw.Rank, i: u32, R: usize, ahead: ?*const kv_ahead.Ahead) !void {
     const c = &r.w.config;
     const loop = c.loop;
     const j = loop.layerOf(i);
     const looped = i >= loop.prelude and i < loop.prelude + loop.body * loop.cycles;
-    const k: dsa_block.Kernels = .{ .set = f.set(), .ops = f.m.ops(), .prof = f.prof, .split = f.indexSplit(r), .columns = f.dsaColumns(r), .ranks = try @import("cuda_kv_ranks.zig").of(f, r, j) };
+    var k: dsa_block.Kernels = .{ .set = f.set(), .ops = f.m.ops(), .prof = f.prof, .split = f.indexSplit(r), .columns = f.dsaColumns(r), .ranks = try @import("cuda_kv_ranks.zig").of(f, r, j) };
+    if (k.ranks) |*u| u.next = ahead;
     const a = r.w.layers[j].mixer.mla;
     if (looped and i >= loop.prelude + loop.body) return second(k, f.stream, a, r, j, R, f.m.loop_apart);
     const s = if (looped) r.b.loop.?.lists(c, r.b.dsa, j) else r.b.dsa;

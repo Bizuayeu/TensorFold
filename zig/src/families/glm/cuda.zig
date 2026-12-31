@@ -37,6 +37,7 @@ pub const loop_kernels = @import("cuda_loop_kernels.zig");
 pub const kv4 = @import("cuda_kv4.zig");
 pub const embed_file = @import("cuda_embed_file.zig");
 pub const kv_ranks = @import("cuda_kv_ranks.zig");
+pub const kv_ahead = @import("cuda_kv_ahead.zig");
 pub const kvt = @import("cuda_kvt.zig");
 pub const oproj = @import("cuda_oproj.zig");
 pub const kvt_ranks = @import("cuda_kvt_ranks.zig");
