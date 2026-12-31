@@ -6,7 +6,7 @@ const ranks = @import("cuda_ranks.zig");
 const env = @import("sys").env;
 
 pub const model_type = @import("config_loop.zig").model_type;
-/// Text in FITQ 2.0: the pack's records name each width.
+/// Text in FITQ 2.0: the pack's records name each width. `open` refuses the bf16 release, which only the checks read.
 pub const formats: []const []const u8 = &.{"fitq"};
 pub const default_context = native.default_context;
 pub const ceiling_switch = native.ceiling_switch;
@@ -58,6 +58,7 @@ pub fn explain(ptr: ?*anyopaque, err: anyerror) ?[]const u8 {
     return switch (err) {
         error.LoopSetting => "GLM-5.4 runs each stream alone on whole BF16 KV rows: unset --kv-cache, TF_KV_PAGES and every TF_GLM_* setting for pages, pairs, solo chunks, graphs, shared rounds, batched prompts or packed weights",
         error.LoopReadsText => "GLM-5.4 reads text only on CUDA: serve without --vision",
+        error.LoopFormat => "GLM-5.4 is served on CUDA from a FITQ 2.0 folder: this one is in BF16, whose routed experts no kernel here reads",
         error.LoopCutShort => "TF_GLM_LAYERS cuts GLM-5.4 after its loop: give all its layers, or a number up to the loop's end",
         error.SharesNotOnRanks => "GLM-5.4 sums in three shares: serve it on three ranks, or on one that holds all three",
         error.SharesOneRankEach => "GLM-5.4 on one rank runs its three shares in one process: serve without --drafter, --vision, --mtp-confidence, prompt logprobs or structured output, or on three ranks",
@@ -72,10 +73,11 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     for (defaults) |d| _ = env.setenv(d[0], d[1], 0);
     // a pass over several streams or prompts has one stream's second keys: refused here, not in a request
     for (defaults[2..]) |d| if (!std.mem.eql(u8, ranks.environment(d[0]) orelse "0", "0")) return error.LoopSetting;
+    if (!@import("cuda_admit.zig").served(gpa, io, dir)) return error.LoopFormat;
     return native.open(gpa, io, ctx, dir, kernels, o);
 }
 
-test "GLM-5.4 config: images, shared rounds and batched prompts are refused before a device is touched, each in words" {
+test "GLM-5.4 config: images, shared rounds, batched prompts and a bf16 folder are refused before a device is touched, each in words" {
     const names = [_][:0]const u8{ "TF_KV_PAGES", "TF_GLM_PROMPT_PAIR", "TF_GLM_SHARED", "TF_GLM_MULTI_FILL" };
     const gpa = std.testing.allocator;
     var had: [names.len]?[:0]u8 = @splat(null);
@@ -98,6 +100,12 @@ test "GLM-5.4 config: images, shared rounds and batched prompts are refused befo
         try std.testing.expectError(error.LoopSetting, open(gpa, std.testing.io, undefined, "/missing", null, o));
         _ = env.unsetenv(name);
     }
-    for ([_]anyerror{ error.LoopReadsText, error.LoopSetting, error.LoopCutShort, error.SharesNotOnRanks, error.SharesOneRankEach, error.SharesKeepNoStates }) |e|
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = @embedFile("glm54_config_fixture.json") });
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(dir);
+    try std.testing.expectError(error.LoopFormat, open(gpa, std.testing.io, undefined, dir, null, o));
+    for ([_]anyerror{ error.LoopReadsText, error.LoopSetting, error.LoopFormat, error.LoopCutShort, error.SharesNotOnRanks, error.SharesOneRankEach, error.SharesKeepNoStates }) |e|
         try std.testing.expect(std.mem.indexOf(u8, explain(null, e).?, "GLM-5.4") != null); // not another model's words
 }

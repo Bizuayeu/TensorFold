@@ -22,6 +22,15 @@ pub fn plain(gpa: std.mem.Allocator, config_json: []const u8) bool {
     return !root.contains("quantization_config") and text == .object and !text.object.contains("quantization_config");
 }
 
+/// Whether the server takes `dir`: not GLM-5.4's bf16 release, which only the loop's checks open. No config: true.
+pub fn served(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
+    const path = std.fs.path.join(gpa, &.{ dir, "config.json" }) catch return true;
+    defer gpa.free(path);
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20)) catch return true; // the open names it
+    defer gpa.free(text);
+    return !plain(gpa, text);
+}
+
 /// GLM-5.4 in FITQ 2.0: the loader refuses the codes and rotations its kernels do not take.
 fn loopFitq(gpa: std.mem.Allocator, config_json: []const u8) bool {
     const parsed = std.json.parseFromSlice(std.json.Value, gpa, config_json, .{}) catch return false;
@@ -83,6 +92,20 @@ test "GLM EXL3: an all-EXL3 mul1 checkpoint is refused by name, before any weigh
     // a mul1 block under text_config is the same kind
     try testing.expectError(error.UnsupportedQuant, admit(gpa, "{\"text_config\": {\"quantization_config\": {\"quant_method\": \"exl3\", \"bits\": 4, \"codebook\": \"mul1\"}}}", false, &why));
     try testing.expectEqualStrings(exl3.mul1_refusal, why.text());
+}
+
+test "GLM-5.4 config: the server refuses the bf16 release the checks open, and takes a FITQ folder" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(dir);
+    try testing.expect(served(gpa, io, dir)); // no config.json
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("glm54_config_fixture.json") });
+    try testing.expect(!served(gpa, io, dir));
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\": \"glm_loop\", \"text_config\": {}, \"quantization_config\": {\"quant_method\": \"fitq\"}}" });
+    try testing.expect(served(gpa, io, dir));
 }
 
 test "GLM FITQ: GLM-5.4's folder is admitted, another GLM's is refused" {

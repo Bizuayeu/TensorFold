@@ -19,6 +19,7 @@ pub const Pack = struct {
     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Pack {
         var header = try v2.readHeader(gpa, io, dir, null);
         errdefer header.deinit();
+        try expertCodes(header.head.records);
         return .{ .header = header, .signs = try core.Checkpoint.openModelPrefixes(gpa, io, dir, &.{ "L", "MTP.", "HEAD." }) };
     }
 
@@ -41,6 +42,17 @@ pub const Pack = struct {
         return t.bytes;
     }
 };
+
+/// Refuses, by its record's name, a routed expert no grouped kernel reads: before the load, not layers into it.
+pub fn expertCodes(records: []const Record) !void {
+    for (records) |*r| {
+        if (std.mem.indexOf(u8, r.name, ".mlp.experts.") == null) continue;
+        const h = tables.admit(r) catch continue; // `check` names it
+        if (std.mem.indexOfScalar(u32, &cuda.exl3_experts.fitq_halves, h - cuda.exl3.fitq) != null) continue;
+        std.log.warn("{s}: {s}; GLM's experts are read in fq2, fq2p5 or fq4", .{ r.name, if (r.code2) |c| c.name() else @tagName(r.kind) });
+        return error.UnsupportedExl3Width;
+    }
+}
 
 /// The kernels' width of `r`, which holds a K x N projection they take (fitq2_tiles.admit).
 fn check(r: *const Record, k: usize, n: usize) !u32 {
