@@ -17,53 +17,15 @@ const Stream = stream_.Stream;
 /// x's and y's element types (linear.cu DType).
 pub const DType = enum(i32) { f16 = 0, bf16 = 1, f32 = 2 };
 
-/// The three codebooks (exl3_format.zig's, numbered as the kernel's).
-pub const Codebook = enum(u3) { inst3 = 0, mcg = 1, mul1 = 2 };
-
-/// Added to 2 * bits in `halves`: a FITQ 2.0 width (FITQ in exl3_decode.cuh); svh is fp32 s_row, signed.
-pub const fitq = 64;
+const table = @import("exl3_variants.zig");
+pub const Codebook = table.Codebook;
+pub const fitq = table.fitq;
+pub const tileWords = table.tileWords;
+pub const Variant = table.Variant;
+pub const variants = table.variants;
+pub const symbol = table.symbol;
+pub const variantIndex = table.variantIndex;
 pub const fitq2_tiles = @import("fitq2_tiles.zig");
-
-/// 32-bit words of a 16 x 16 tile.
-pub fn tileWords(halves: usize) usize {
-    return 4 * (if (halves > fitq) halves - fitq else halves);
-}
-
-/// One compiled kernel: 2 * bits halves, a codebook, and the warps one block runs.
-pub const Variant = struct { halves: u32, codebook: Codebook, warps: u32 };
-
-/// Every instantiation of exl3_linear.cu: every width (whole bits, the mul1 half steps), 2, 4 and 8 warps.
-pub const variants = blk: {
-    var vs: [99]Variant = undefined;
-    var i: usize = 0;
-    const counts = [_]u32{ 4, 8, 2 }; // 2 last: the 4- and 8-warp indices stay as they were
-    for (counts) |warps| {
-        for ([_]u32{ 2, 1, 0 }) |cbi| {
-            const cb: Codebook = @fromBackingInt(@intCast(cbi));
-            var halves: u32 = 2;
-            while (halves <= 16) : (halves += 2) {
-                vs[i] = .{ .halves = halves, .codebook = cb, .warps = warps };
-                i += 1;
-            }
-            if (cb != .mul1) continue; // CUDA kernels carry the half steps for mul1 only
-            halves = 3;
-            while (halves <= 13) : (halves += 2) { // the mul1 half steps, 1.5 to 6.5 bits (format.py's BITS)
-                vs[i] = .{ .halves = halves, .codebook = cb, .warps = warps };
-                i += 1;
-            }
-        }
-    }
-    for (counts) |warps| for ([_]u32{ 8, 12, 16 }) |halves| { // FITQ: 4 bits, 6 bits and plain8
-        vs[i] = .{ .halves = fitq + halves, .codebook = .mul1, .warps = warps };
-        i += 1;
-    };
-    break :blk vs;
-};
-
-/// The kernel's extern "C" name for an instantiation (linear.cu's TF_EXL3_LINEAR macro).
-pub fn symbol(comptime halves: u32, comptime codebook: Codebook, comptime warps: u32) [:0]const u8 {
-    return std.fmt.comptimePrint("tf_exl3_linear_{d}_{d}_{d}", .{ halves, @backingInt(codebook), warps });
-}
 
 pub const rot_in_symbol = "tf_exl3_rot_in";
 
@@ -75,13 +37,6 @@ pub const wc_variants = midm_tables.wc_variants;
 pub const wcPick = midm_tables.wcPick;
 const wcShared = midm_tables.wcShared;
 const mpgIndex = midm_tables.mpgIndex;
-
-pub fn variantIndex(halves: u32, codebook: Codebook, warps: u32) ?usize {
-    for (variants, 0..) |v, i| {
-        if (v.halves == halves and v.codebook == codebook and v.warps == warps) return i;
-    }
-    return null;
-}
 
 /// From this many 128-column blocks a shape plans one K split, so a view that wide keeps the whole matrix's bits.
 pub const wide_blocks = 64;
