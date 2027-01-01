@@ -4,9 +4,6 @@ const builtin = @import("builtin");
 const cuda = @import("cuda");
 const safetensors = @import("core").safetensors;
 
-/// madvise's MADV_POPULATE_READ (Linux 5.14): the pages read in and mapped before it returns.
-const populate_read = 22;
-
 pub const Table = struct {
     map: []align(std.heap.page_size_min) const u8,
     rows: []const u8, // the table's bytes in it
@@ -50,13 +47,18 @@ pub const Table = struct {
         return .{ lo, std.mem.alignForward(usize, at + t.row, page) - lo };
     }
 
-    /// `ids`' rows read in, their reads overlapping, and mapped: a row the kernel finds unmapped it waits for alone.
+    /// `ids`' rows asked for together, then a byte of each page read: a page no core has touched still faults on the GPU.
     pub fn ahead(t: *const Table, ids: []const i32) void {
         if (comptime builtin.os.tag != .linux) return;
-        for ([_]u32{ std.c.MADV.WILLNEED, populate_read }) |advice| for (ids) |id| {
+        for (ids) |id| {
             const lo, const len = t.pages(@intCast(id));
-            _ = std.c.madvise(@ptrFromInt(lo), len, advice); // advice: a refusal leaves the page to the kernel's own wait
-        };
+            _ = std.c.madvise(@ptrFromInt(lo), len, std.c.MADV.WILLNEED); // advice: refused, the read below waits alone
+        }
+        for (ids) |id| {
+            const lo, const len = t.pages(@intCast(id));
+            var at = lo;
+            while (at < lo + len) : (at += std.heap.pageSize()) _ = @as(*const volatile u8, @ptrFromInt(at)).*;
+        }
     }
 };
 
