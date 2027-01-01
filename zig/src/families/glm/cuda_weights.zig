@@ -442,10 +442,7 @@ const Loader = struct {
             try up.upload(0, std.mem.sliceAsBytes(words[0 .. count * up_len]));
             try down.upload(0, std.mem.sliceAsBytes(words[count * up_len ..]));
         } else {
-            const threads = packing.packers(@import("cuda_ranks.zig").environment("TF_GLM_LOAD_PACK")) catch |err| {
-                std.log.err("TF_GLM_LOAD_PACK: 1 to {d} packer threads", .{packing.max_packers});
-                return err;
-            };
+            const threads = try packing.setting();
             const pending = try L.gpa.alloc([3]formats.Pending, count); // read here: the checkpoint marks what is read
             defer L.gpa.free(pending);
             for (pending, 0..) |*p, e| inline for (.{ "gate_proj", "up_proj", "down_proj" }, 0..) |proj, m| {
@@ -486,7 +483,7 @@ fn recipeTable(r: *const core.modelopt.Recipes) ?*const core.modelopt.Recipes {
 pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, mtp_load: MtpLoad) !Weights {
     if (@import("cuda_tfq3.zig").isTfq3(gpa, io, dir)) return @import("cuda_tfq3.zig").loadWeights(gpa, io, d, stream, tools, dir, c, share, layers, mtp_load);
     if (c.exl3_mul1 and !c.fitq and share.world != 1) return error.Mul1NeedsSingleRank;
-    if (c.exl3_mul1 and !c.fitq and (mtp_load == .draft_only or (mtp_load == .full and c.mtp > 0))) return error.Mul1MtpNotLoaded;
+    if (c.exl3_mul1 and c.loop.body == 0 and (mtp_load == .draft_only or (mtp_load == .full and c.mtp > 0))) return error.Mul1MtpNotLoaded;
     var w: Weights = .{ .gpa = gpa, .config = c, .share = share };
     errdefer w.deinit();
     const prefix = prefixOf(&c);

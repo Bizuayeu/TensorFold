@@ -10,6 +10,17 @@ const projection = @import("cuda_proj.zig");
 
 const prefix = "model.language_model.";
 
+/// Whether its own MTP layer loads. A mul1 (FITQ 2.0) one outside TFQ3 does only on GLM-5.4: `draft` takes its head.
+pub fn local(c: *const @import("config.zig").Config, tfq3: bool) bool {
+    return c.mtp > 0 and (tfq3 or !c.exl3_mul1 or c.loop.body > 0);
+}
+
+/// The engine's MTP part: none without drafts or a layer to draft with, a drafter's head, else the local MTP layer.
+pub fn mode(c: *const @import("config.zig").Config, tfq3: bool, drafts: bool, drafter: bool) weights.MtpLoad {
+    if (!drafts or !(drafter or local(c, tfq3))) return .none;
+    return if (drafter) .draft_only else .full;
+}
+
 /// weights.load's MTPW: layer `layers` as plain DSA + MoE, norms, eh_proj, draft head from the rank's head rows.
 pub fn load(L: anytype, head_ck: *core.Checkpoint) !weights.Mtp {
     const c = &L.w.config;
