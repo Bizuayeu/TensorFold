@@ -25,17 +25,13 @@ pub const Table = struct {
         const from = std.mem.alignBackward(u64, offset, std.heap.pageSize());
         const skip: usize = @intCast(offset - from);
         const all = try std.posix.mmap(null, skip + len, .{ .READ = true }, .{ .TYPE = .SHARED }, file, from);
+        _ = std.c.madvise(all.ptr, all.len, std.c.MADV.RANDOM); // rows, not runs: no read past the pages asked for
         return .{ .map = all, .rows = all[skip..], .row = row };
     }
 
     pub fn close(t: *Table) void {
         if (comptime builtin.os.tag != .windows) std.posix.munmap(t.map);
         t.* = undefined;
-    }
-
-    /// All of it read once: a token new to a chat would wait for an SSD gone idle. Files read later can push it out.
-    pub fn warm(t: *const Table) void {
-        touch(@intFromPtr(t.map.ptr), t.map.len);
     }
 
     /// Where a kernel reads row 0.
@@ -60,14 +56,9 @@ pub const Table = struct {
         }
         for (ids) |id| {
             const lo, const len = t.pages(@intCast(id));
-            touch(lo, len);
+            var at = lo;
+            while (at < lo + len) : (at += std.heap.pageSize()) _ = @as(*const volatile u8, @ptrFromInt(at)).*;
         }
-    }
-
-    /// A byte of each page from `lo` on, read by this core.
-    fn touch(lo: usize, len: usize) void {
-        var at = lo;
-        while (at < lo + len) : (at += std.heap.pageSize()) _ = @as(*const volatile u8, @ptrFromInt(at)).*;
     }
 };
 
@@ -84,7 +75,6 @@ test "GLM embedding: a table left in its file maps its own rows at any even offs
     for ([_]usize{ 0, 2, 4096, 9002 }) |offset| {
         var x = try Table.view(file.handle, offset, 3 * 6000, 6000);
         defer x.close();
-        x.warm();
         x.ahead(&.{ 2, 0, 2 });
         try t.expectEqualSlices(u8, bytes[offset..][0 .. 3 * 6000], x.rows);
         try t.expectEqual(@intFromPtr(x.map.ptr) + offset % std.heap.pageSize(), x.address());
