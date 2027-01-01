@@ -3,6 +3,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const cuda_pdl = @import("cuda_pdl.zig");
 const glue = @import("cuda_glue.zig");
+const embed_file = @import("cuda_embed_file.zig");
 const mm = @import("cuda_mm.zig");
 const q4 = @import("cuda_q4.zig");
 const df = @import("dflash.zig");
@@ -118,7 +119,7 @@ pub fn pass(dr: *Drafter, e: anytype, S: usize, rank0: bool) !void {
     const kvh: u32 = @intCast(shape.kvw / shape.hd);
     const qh: u32 = @intCast(shape.qh);
     const half: u32 = @intCast(shape.hd / 2); // rotate-half's pairs, a thread each
-    try glue.embedB16(set(e), e.stream, dr.ids, e.w.embed, dr.x, M, D, 1);
+    try embed_file.embed(set(e), e.stream, &e.w, dr.ids, 0, dr.x, M, D, 1);
     for (dr.layers, 0..) |l, li| {
         // attention, wrapped in the attention conv
         try glue.rmsnorm(set(e), e.stream, dr.x, D, l.in_norm, dr.y, D, null, df.EPS, M, D);

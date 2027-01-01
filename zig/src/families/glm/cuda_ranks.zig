@@ -39,7 +39,7 @@ pub const Settings = struct {
     kvt_rate: u8 = 0, // TF_GLM_KV4_ROUND=tfq4.5, tfq5 or tfq5.5: twice the bits, its rounding by TFQ v6 rows (cuda_kvt.zig)
     loop_apart: bool = false, // the checks': GLM-5.4's second cycle as TF_GLM_KV4 and TF_GLM_KV_RANKS run it (no variable sets it)
     kv_ranks_poison: bool = false, // the checks': NaN bytes under every gather of them (no variable sets it)
-    embed_file: bool = false, // TF_GLM_EMBED_FILE=1: the token table read from its file (cuda_embed_file.zig), each rank for itself
+    embed_file: bool = false, // TF_GLM_EMBED_FILE=1: the token table left in its file (cuda_embed_file.zig), each rank for itself
     dsa_columns: bool = false, // TF_GLM_DSA_COLUMNS=1: DSA output shards, Flash over two tiled ranks or full GLM over three
     heat: ?heat.Bands = null, // TF_HEAT_HIGH and TF_HEAT_LOW (upstream's names): a prompt chunk waits on every rank's hottest zone
     layers: u32 = 0, // TF_GLM_LAYERS: the first this many layers only, a thin model for one-GPU checks (0: all)
@@ -182,6 +182,7 @@ pub const Settings = struct {
             }
         }
         if (get("TF_GLM_EMBED_FILE")) |v| try readFlag(v, &s.embed_file, "TF_GLM_EMBED_FILE: 0 or 1", problem);
+        if (s.mtp_chain) s.embed_file = false; // its ids stay on the GPU, where no host can send their rows
         if (get("TF_GLM_DSA_COLUMNS")) |v| try readFlag(v, &s.dsa_columns, "TF_GLM_DSA_COLUMNS: 0 or 1", problem);
         if (get("TF_GLM_OVERLAP_PIECES")) |v| {
             s.pieces = std.fmt.parseInt(u32, v, 10) catch 0;

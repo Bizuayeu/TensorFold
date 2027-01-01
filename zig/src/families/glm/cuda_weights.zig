@@ -49,7 +49,7 @@ pub const Weights = struct {
     config: cfg.Config,
     share: shard.Share,
     embed: u64 = 0, // bf16 [vocab][dims]
-    table: ?@import("cuda_embed_file.zig").Table = null, // TF_GLM_EMBED_FILE: `embed` is its address
+    table: ?@import("cuda_embed_file.zig").Table = null, // TF_GLM_EMBED_FILE: left in its file, and `embed` is 0
     layers: []Layer = &.{},
     norm: glue.Norm = .{ .bf16 = 0 },
     head: projection.Proj = .{ .bf16 = 0 }, // [share.vocab][dims]: bf16, or MXFP8 for the lane
@@ -513,7 +513,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: c
         const at = try L.ck.locate(L.last);
         if (embedding.dtype != .bf16 or at.len != embedding.bytes.len) return error.TableNotReadable; // as stored alone
         w.table = try @import("cuda_embed_file.zig").Table.open(d, at, c.hidden * 2);
-        w.embed = w.table.?.address();
+        try w.table.?.room(gpa, d, 2 * @import("cuda_state.zig").prefill_rows);
         std.log.info("glm: TF_GLM_EMBED_FILE=1, the token table's {d} MiB stay in the checkpoint file", .{at.len >> 20});
     } else {
         try L.whole(embedding, .bf16);
