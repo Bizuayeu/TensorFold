@@ -4,6 +4,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- **Active KV spill test wait ceiling:** Align active KV spill fixture and policy test wait ceilings with the shared 60-second monotonic disk-test deadline.
+
 - **CUDA RoCE gather multi-CTA ordering:** Fix multi-CTA `acq_rel` arrival tracking and system-scoped staging/doorbell release ordering in `roce_gather.cu`.
 
 - **NemoChonk HIP foundation:** Add NemoChonk HIP configuration, safetensors weight loader, state layout, and ABI contract definitions with compiled validation coverage.
