@@ -309,3 +309,126 @@ test "shared re-probe: a fresh proposal below the confidence floor refreshes evi
         try t.expect(tr.idle == 0 and tr.rows == null and tr.held == 1 and tr.verified == verified);
     }
 }
+
+/// Streams under plain_guard and a measured shared price, each head right or wrong by its stream.
+const Priced = struct {
+    s: Setup = .{},
+    wrong: [8]bool = @splat(false),
+
+    fn init(x: *Priced, count: usize, block: bool) !void {
+        try x.s.initN(16, count);
+        x.s.cfg.plain_guard = true;
+        x.s.cfg.k.fixed_draft_block = block;
+        x.s.e.rule.plain_guard = true;
+        x.s.e.rule.k = x.s.cfg.k;
+        for (0..2) |_| try x.s.e.rule.shared_price.observeHeadFor(a, count, 0, count, 8, 0, false, true, true);
+        x.s.target.head_accepts = 8;
+    }
+
+    /// Each round's price is observed as a timed engine does; a wrong head's first held draft misses.
+    fn steps(x: *Priced, n: usize) !void {
+        for (0..n) |_| {
+            for (x.s.streams[0..x.s.n], x.wrong[0..x.s.n]) |*s, wrong| if (x.s.target.lanes.getPtr(s)) |l| {
+                if (wrong and l.held.items.len > 0) l.held.items[0] = (l.held.items[0] + 1) % lanes.fake.vocab;
+            };
+            try x.s.e.step();
+            const rows = x.s.target.last_rows;
+            const plain = rows == x.s.n;
+            try x.s.e.rule.shared_price.observeHeadFor(a, x.s.n, 0, rows, 8, if (plain) 0 else 2, false, plain, false);
+        }
+    }
+
+    /// The second stream's misses price it out; from then on every head lands.
+    fn rest(x: *Priced) !void {
+        x.wrong[1] = true;
+        try x.steps(80);
+        const before = x.s.streams[1].drafted;
+        try x.steps(8);
+        try t.expectEqual(before, x.s.streams[1].drafted);
+        x.wrong = @splat(false);
+    }
+
+    /// Rounds until the second stream's grants are whole for good.
+    fn back(x: *Priced) !usize {
+        var whole: usize = 0; // in a row
+        var waited: usize = 0;
+        while (whole < 100) : (waited += 1) {
+            if (waited == 2000) return error.NeverBack;
+            const before = x.s.streams[1].drafted;
+            try x.steps(1);
+            whole = if (x.s.streams[1].drafted == before + 3) whole + 1 else 0;
+        }
+        return waited - whole;
+    }
+};
+
+/// A copy of `tokens` whatever the context: the stream holds no head drafts while it proposes.
+const Copies = struct {
+    tokens: [3]u32 = .{ 1, 2, 3 },
+
+    fn propose(ptr: *anyopaque, _: []const u32, most: i64) anyerror![]const u32 {
+        const x: *Copies = @ptrCast(@alignCast(ptr));
+        return x.tokens[0..@intCast(@min(3, @max(0, most)))];
+    }
+    fn lastMatch(_: *anyopaque) i64 {
+        return 1000;
+    }
+    const vtable: @import("proposer.zig").Proposer.VTable = .{ .propose = propose, .last_match = lastMatch };
+};
+
+test "shared re-probe: a stream at rest drafts again under a measured price, whatever its peer does" {
+    const Peer = enum { drafts, copies, rests };
+    const cases = [_]struct { bool, Peer }{
+        .{ true, .drafts },
+        .{ false, .drafts },
+        .{ true, .copies },
+        .{ false, .copies },
+        .{ true, .rests }, // blocks alone: their price goes stale with no rows at all
+    };
+    for (cases) |case| {
+        const block, const peer = case;
+        var x: Priced = .{};
+        defer x.s.deinit();
+        try x.init(2, block);
+        var copies: Copies = .{};
+        if (peer == .copies) x.s.streams[0].proposer = .{ .ptr = &copies, .vtable = &Copies.vtable };
+        x.wrong[0] = peer == .rests;
+        try x.rest();
+        const rounds = try x.back();
+        errdefer std.debug.print("shared re-probe: {t} {}: back after {d} rounds\n", .{ peer, block, rounds });
+        try t.expect(rounds < 1000);
+    }
+}
+
+test "shared re-probe: a crowded round's re-probe keeps the rows left, and one left none asks again sooner" {
+    for ([_]u32{ 6, 5 }) |batch| { // one row left beside the peer's whole window, or none
+        var x: Priced = .{};
+        defer x.s.deinit();
+        try x.init(2, true);
+        try x.rest();
+        x.s.cfg.batch_rows = batch;
+        const before = x.s.track(1);
+        for (0..600) |_| if (x.s.track(1).held == before.held) try x.steps(1);
+        try t.expectEqual(before.verified + (batch - 5), x.s.track(1).verified);
+        x.s.cfg.batch_rows = 16;
+        try x.steps(130);
+        try t.expect(x.s.track(1).verified > before.verified);
+    }
+}
+
+test "shared re-probe: under a measured price heads that never land are asked about once a stale age each" {
+    for ([_]usize{ 2, 8 }) |count| {
+        var x: Priced = .{};
+        defer x.s.deinit();
+        try x.init(count, true);
+        x.wrong = @splat(true);
+        x.wrong[0] = false; // a peer that drafts keeps the price fresh
+        try x.steps(200);
+        const asked = x.s.requested();
+        try x.steps(4096);
+        const asks = x.s.requested() - asked;
+        try t.expect(asks > 0 and asks <= (count - 1) * 4096 / 256);
+        x.wrong[0] = true; // all at rest: no stream is taken for a lost one
+        try x.steps(4096);
+    }
+}

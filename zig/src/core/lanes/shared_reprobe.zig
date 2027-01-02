@@ -4,6 +4,7 @@ const Engine = @import("engine.zig").Engine;
 const Stream = @import("stream.zig").Stream;
 const win = @import("windows.zig");
 const ctx = @import("ctx_bucket.zig");
+const stale = @import("shared_price.zig").stale;
 
 /// A stream's zero-grant run and its re-probes, kept with its depth state (dropped with the stream's round state).
 pub const Track = struct {
@@ -12,6 +13,7 @@ pub const Track = struct {
     wait: u64 = 0, // rounds the next re-probe waits (0: k.reprobe_after)
     rows: ?u32 = null, // a re-probe's drafts, asked this round and kept at the next verify
     probed: bool = false, // this round's verify holds a re-probe: its observation leaves the wait doubled
+    missed: bool = false, // no verify kept a row of its last re-probe: the next one waits no price's age
     returned: bool = false, // priced grants paid after a re-probe: the engine's spacing starts over
     streak: u64 = 0, // priced verifies in a row since the last zero-grant round
     kept: f64 = 0, // drafts those verifies kept
@@ -25,6 +27,7 @@ pub const Track = struct {
     pub fn observed(t: *Track, expected: f64, accepted: i64, enough: u64) void {
         t.idle = 0;
         t.peers = 0;
+        t.missed = false;
         t.landed = t.landed or accepted > 0;
         if (t.probed) {
             t.probed = false;
@@ -71,8 +74,13 @@ pub fn apply(e: *Engine, plans: []const win.Plan, heads: []const usize, budgets:
     if (e.trim != null) return;
     // Flash Next's untimed CUDA profile used node chances without shared re-probes.
     if (e.cfg.shared_price_policy == .flashnext_cuda_mtp) return;
-    // a paired plain price re-trials drafting once its drafted point goes stale (shared_price.zig)
-    if (e.rule.sharedPriceAt(plans.len, ctx.ofPlans(plans), win.anySampled(plans)) != null) return;
+    // a measured price re-trials drafting once it goes stale (shared_price.zig). A peer's rows keep it fresh: a stream
+    // at rest counts the rounds that hold some to the same age
+    const priced = e.rule.sharedPriceAt(plans.len, ctx.ofPlans(plans), win.anySampled(plans)) != null;
+    const fresh = for (plans) |p| {
+        if (p.count() > 0) break true;
+    } else false;
+    if (priced and !fresh) return;
     // one re-probe in flight: its rows wait for a verify; a stream that left drafting drops them
     var inflight = false;
     for (plans) |p| if (p.stream.depth) |*st| if (st.reprobe.rows != null) {
@@ -89,7 +97,7 @@ pub fn apply(e: *Engine, plans: []const win.Plan, heads: []const usize, budgets:
         t.peers = @max(t.peers, plans.len);
         if (budgets[h] == 0) t.broken(); // a zero grant ends the run of priced verifies
         any = true;
-        const wait = if (t.wait == 0) k.reprobe_after else t.wait;
+        const wait = @max(if (t.wait == 0) k.reprobe_after else t.wait, if (priced and !t.missed) stale else 0);
         if (k.reprobe_after == 0 or t.idle < wait or t.idle <= longest) continue;
         pick = h;
         longest = t.idle;
@@ -123,13 +131,13 @@ pub fn apply(e: *Engine, plans: []const win.Plan, heads: []const usize, budgets:
     }
     if (k.reprobe_after == 0) return; // re-probes off: no stream is owed one
     // every eligible stream is reached within the widest wait for each peer its idle run saw (a later drop keeps it)
-    for (heads) |i| if (eligible(e, plans[i])) if (plans[i].stream.depth) |st| if (st.reprobe.idle > cap + cap * st.reprobe.peers) {
+    for (heads) |i| if (eligible(e, plans[i])) if (plans[i].stream.depth) |st| if (st.reprobe.idle > @max(cap, stale) + cap * st.reprobe.peers) {
         std.log.warn("lanes: shared stream {s} took no draft feedback for {d} rounds", .{ plans[i].stream.id, st.reprobe.idle });
         return error.SharedFeedbackLost;
     };
 }
 
-/// At a shared verify: a held re-probe keeps its rows (those over a confidence floor) while the round has room.
+/// At a shared verify: a held re-probe keeps the rows (those over a confidence floor) the round has room for.
 pub fn keep(e: *const Engine, plans: []win.Plan, counts: []u32, probs: []const []const f64) void {
     var total: u64 = 0;
     for (plans, counts) |p, c| total += 1 + (if (p.kind == .forced) p.count() else c);
@@ -142,13 +150,12 @@ pub fn keep(e: *const Engine, plans: []win.Plan, counts: []u32, probs: []const [
         if (head and e.cfg.node_probabilities) t.idle = 0;
         const rows = t.rows orelse continue;
         t.rows = null;
+        t.missed = true; // until its observation
         if (!head) continue;
         t.held += 1;
-        const want: u32 = @intCast(@min(rows, p.count(), chances.len));
-        if (want > c.* and total + want - c.* <= room) {
-            total += want - c.*;
-            c.* = want;
-        }
+        const more: u32 = @intCast(@min(@min(rows, p.count(), chances.len) -| c.*, room -| total));
+        total += more;
+        c.* += more;
         if (c.* == 0) continue;
         t.verified += 1;
         t.probed = true;
