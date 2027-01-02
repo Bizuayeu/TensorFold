@@ -36,14 +36,22 @@ test {
     _ = @import("cuda_q4_test.zig");
     _ = @import("cuda_q4_e2e_test.zig");
     _ = @import("cuda_nvfp4_tree_test.zig");
+    _ = @import("cuda_nvfp4_pair_tree_test.zig");
+    _ = @import("cuda_shared_trees_test.zig");
+    _ = @import("cuda_pair_failure_test.zig");
     _ = @import("cuda_df2_pair_test.zig");
     _ = @import("cuda_df2_pair_backend_test.zig");
+    _ = @import("cuda_df2_pair_tree_test.zig");
     _ = @import("cuda_df2_pair_engine_test.zig");
+    _ = @import("cuda_pair_trees_serve_test.zig");
     _ = @import("cuda_window_costs_test.zig");
     _ = @import("cuda_kept_test.zig");
     _ = @import("cuda_kept_skip_test.zig");
     _ = @import("kvqsa.zig");
     _ = @import("cuda_nvfp4_test.zig");
     _ = @import("cuda_snapshot.zig");
+    _ = @import("cuda_tp_test.zig");
+    _ = @import("cuda_tp_ranks.zig");
+    _ = @import("cuda_tp.zig");
 }
 pub const tree = @import("cuda_tree.zig");

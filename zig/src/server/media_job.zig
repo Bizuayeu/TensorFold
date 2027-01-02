@@ -189,7 +189,7 @@ pub const Registry = struct {
             r.request_bytes = try std.math.add(usize, r.request_bytes, record.request.len);
         } else if (record.state.terminal()) {
             r.retained += 1;
-            r.result_bytes = try std.math.add(usize, r.result_bytes, record.resultBytes());
+            r.result_bytes = try std.math.add(usize, r.result_bytes, try record.resultBytes());
         }
     }
 
@@ -312,8 +312,9 @@ pub const Registry = struct {
         const request_bytes = record.request.len;
         var committed = false;
         var released = false;
+        var next_total_result_bytes: usize = r.result_bytes;
         defer if (committed and !released) {
-            r.releaseTerminal(record, request_bytes);
+            r.releaseTerminal(request_bytes, next_total_result_bytes);
             r.ended.broadcast(r.io);
         };
         var persistence_failure: ?anyerror = null;
@@ -357,6 +358,8 @@ pub const Registry = struct {
                     }
                 },
             }
+            const next_result_bytes = try next.resultBytes();
+            next_total_result_bytes = std.math.add(usize, r.result_bytes, next_result_bytes) catch return error.CorruptResult;
             r.store.save(&next) catch |e| {
                 persistence_failure = e;
             };
@@ -364,7 +367,7 @@ pub const Registry = struct {
         if (record.request.len > 0) r.gpa.free(record.request);
         record.* = next;
         committed = true;
-        r.releaseTerminal(record, request_bytes);
+        r.releaseTerminal(request_bytes, next_total_result_bytes);
         released = true;
         r.ended.broadcast(r.io);
         const retention = r.enforceRetention();
@@ -375,12 +378,12 @@ pub const Registry = struct {
         return retention;
     }
 
-    fn releaseTerminal(r: *Registry, record: *Record, request_bytes: usize) void {
+    fn releaseTerminal(r: *Registry, request_bytes: usize, next_result_bytes: usize) void {
         r.running -= 1;
         r.active -= 1;
         r.request_bytes -= request_bytes;
         r.retained += 1;
-        r.result_bytes += record.resultBytes();
+        r.result_bytes = next_result_bytes;
     }
 
     pub fn cancel(r: *Registry, id: []const u8, owner: Owner) !?CancelStatus {
@@ -418,16 +421,21 @@ pub const Registry = struct {
         return .cancelled;
     }
 
-    fn removeAt(r: *Registry, index: usize) void {
+    fn removeAt(r: *Registry, index: usize) !void {
+        const result_bytes = try r.jobs.items[index].resultBytes();
+        const remaining = std.math.sub(usize, r.result_bytes, result_bytes) catch return error.CorruptResult;
+        const retained = std.math.sub(usize, r.retained, 1) catch return error.CorruptResult;
         const record = r.jobs.orderedRemove(index);
-        r.retained -= 1;
-        r.result_bytes -= record.resultBytes();
+        r.retained = retained;
+        r.result_bytes = remaining;
         record.deinit(r.gpa);
         r.gpa.destroy(record);
     }
 
-    fn clearResult(r: *Registry, record: *Record) void {
-        r.result_bytes -= record.resultBytes();
+    fn clearResult(r: *Registry, record: *Record) !void {
+        const result_bytes = try record.resultBytes();
+        const remaining = std.math.sub(usize, r.result_bytes, result_bytes) catch return error.CorruptResult;
+        r.result_bytes = remaining;
         if (record.message) |message| if (message.len > 0) r.gpa.free(message);
         freeArtifacts(r, record.artifacts);
         record.state = .cancelled;
@@ -438,11 +446,14 @@ pub const Registry = struct {
 
     fn removeIndex(r: *Registry, index: usize) !void {
         const record = r.jobs.items[index];
+        const result_bytes = try record.resultBytes();
+        _ = std.math.sub(usize, r.result_bytes, result_bytes) catch return error.CorruptResult;
+        _ = std.math.sub(usize, r.retained, 1) catch return error.CorruptResult;
         r.store.remove(record) catch |e| {
-            if (e == error.DeleteIncomplete) r.clearResult(record);
+            if (e == error.DeleteIncomplete) try r.clearResult(record);
             return e;
         };
-        removeAt(r, index);
+        try r.removeAt(index);
     }
 
     fn enforceRetention(r: *Registry) !void {

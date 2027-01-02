@@ -6,6 +6,12 @@ const module = @import("module.zig");
 const launch_ = @import("launch.zig");
 const stream_ = @import("stream.zig");
 const kernels = @import("kernels.zig");
+pub const reuse = @import("utq_reuse.zig");
+
+/// Blackwell desktop (`sm_120`) and DGX Spark GB10 (`sm_121`) share the zero-spill UTQ decode accelerators.
+pub fn supportsDecodeAccelerators(capability: u32) bool {
+    return capability == 120 or capability == 121;
+}
 
 const Driver = driver.Driver;
 const Module = module.Module;
@@ -15,6 +21,7 @@ const Stream = stream_.Stream;
 pub fn Backend(comptime utq: type) type {
     return struct {
         pub const CodebookId = utq.CodebookId;
+        pub const mixed_supported_mask: u32 = reuse.mixedSupportedMask(utq);
 
         pub const ExpertTile = extern struct {
             expert: u32,
@@ -103,6 +110,48 @@ pub fn Backend(comptime utq: type) type {
             return k + ((slots - k) >> 6);
         }
 
+        pub const FusedDensePlan = struct {
+            desc: FusedDenseDesc,
+            pair_idx: usize,
+            total_n: u32,
+        };
+
+        /// Validates fused dense projections and builds the shared CUDA `FusedDenseDesc`.
+        pub fn buildFusedDensePlan(
+            ws: []const DenseWeight,
+            out_cols: []const u32,
+            out_stride: u32,
+            require_same_signs: bool,
+        ) !FusedDensePlan {
+            if (ws.len == 0 or ws.len > 4 or ws.len != out_cols.len) return error.InvalidUtqShape;
+            const w0 = ws[0];
+            const pair_idx = pairIndex(w0.codebook, w0.bpw_x2) orelse return error.InvalidRateCodebook;
+            if (w0.k == 0 or (w0.k % 128) != 0) return error.InvalidUtqShape;
+            var desc: FusedDenseDesc = .{
+                .num_projs = @intCast(ws.len),
+                .total_n_rt = 0,
+                .k = w0.k,
+                .out_stride = out_stride,
+            };
+            var total_n: u32 = 0;
+            for (ws, out_cols, 0..) |w, col, p| {
+                if (w.n == 0 or (w.n % 32) != 0 or w.k != w0.k) return error.InvalidUtqShape;
+                if (w.codebook != w0.codebook or w.bpw_x2 != w0.bpw_x2) return error.InvalidRateCodebook;
+                if (w.lut_i8 != w0.lut_i8) return error.InvalidUtqShape;
+                if (require_same_signs and w.signs != w0.signs) return error.InvalidUtqShape;
+                const col_end = std.math.add(u32, col, w.n) catch return error.InvalidUtqShape;
+                if (col_end > out_stride) return error.InvalidUtqShape;
+                total_n = std.math.add(u32, total_n, w.n) catch return error.InvalidUtqShape;
+                desc.words[p] = w.words;
+                desc.scales[p] = w.scales;
+                desc.orig_n[p] = w.n;
+                desc.col_off[p] = col;
+                desc.total_n_rt += w.n / 32;
+                desc.rt_end[p] = desc.total_n_rt;
+            }
+            return .{ .desc = desc, .pair_idx = pair_idx, .total_n = total_n };
+        }
+
         pub const DenseKernel = enum { dec1, prefill };
 
         pub const DenseDispatch = struct {
@@ -178,6 +227,7 @@ pub fn Backend(comptime utq: type) type {
             d: *const Driver,
             mod: Module,
             fast: FastOps,
+            mixed_lookup: ?Function = null,
             int8_gs64_bf16: Function,
             int8_gs64_splitk: Function,
             int8_gs64_splitk_reduce: Function,
@@ -261,6 +311,36 @@ pub fn Backend(comptime utq: type) type {
                 const total_warps = n_tokens * (pad_k >> 7);
                 const grid_x = (total_warps + 3) >> 2;
                 try launch_.launch(self.prep_dense_bf16, .{ .grid = .{ .x = grid_x }, .block = .{ .x = 128 } }, stream, &a);
+            }
+
+            pub fn loadDecodeAccelerators(self: *Kernels) !void {
+                if (!supportsDecodeAccelerators(try self.d.currentCapability())) return;
+                self.mixed_lookup = try self.mod.optionalFunction("utq_mixed_lookup_64");
+                try self.fast.loadDenseReuse(self.mod);
+            }
+
+            pub fn tryMixedLookup(
+                self: *const Kernels,
+                stream: Stream,
+                w: MoeWeight,
+                x: u64,
+                ids: u64,
+                dst: u64,
+                slots: u32,
+                split: u32,
+            ) !bool {
+                const f = self.mixed_lookup orelse return false;
+                if (!reuse.mixed(w, ids, slots, split, mixed_supported_mask)) return false;
+                const base = w.lut_i8 - w.codebook.offset();
+                const small: u64 = base + CodebookId.gauss128_i8.offset();
+                const large: u64 = base + CodebookId.gauss1024_i8.offset();
+                var args: launch_.Args = .{};
+                inline for (.{ w.words, w.scales, x, ids, dst, small, large, w.n, w.k, slots, split, w.e_rate_cb, w.e_word_off }) |value| args.add(value);
+                try launch_.launch(f, .{
+                    .grid = .{ .x = w.n >> 6, .y = slots, .z = split },
+                    .block = .{ .x = 256 },
+                }, stream, &args);
+                return true;
             }
 
             pub fn launchDecodeSk(
@@ -433,28 +513,17 @@ pub fn Backend(comptime utq: type) type {
             }
 
             pub fn launchFusedDense(self: *const Kernels, stream: Stream, ws: []const DenseWeight, out_cols: []const u32, out_stride: u32, rot: u64, partial: u64, dst: u64, rows: u32) !void {
-                if (ws.len == 0 or ws.len > 4 or ws.len != out_cols.len or rows == 0 or rows > 16) return error.InvalidUtqShape;
+                if (rows == 0 or rows > 16) return error.InvalidUtqShape;
+                const plan = try buildFusedDensePlan(ws, out_cols, out_stride, false);
                 const w0 = ws[0];
-                const i = pairIndex(w0.codebook, w0.bpw_x2) orelse return error.InvalidRateCodebook;
-                var desc: FusedDenseDesc = .{ .num_projs = @intCast(ws.len), .total_n_rt = 0, .k = w0.k, .out_stride = out_stride };
-                var total_n: u32 = 0;
-                for (ws, out_cols, 0..) |w, col, p| {
-                    desc.words[p] = w.words;
-                    desc.scales[p] = w.scales;
-                    desc.orig_n[p] = w.n;
-                    desc.col_off[p] = col;
-                    desc.total_n_rt += w.n / 32;
-                    desc.rt_end[p] = desc.total_n_rt;
-                    total_n += w.n;
-                }
-                const d = denseDispatch(total_n, w0.k, rows);
+                const d = denseDispatch(plan.total_n, w0.k, rows);
                 var args: launch_.Args = .{};
-                inline for (.{ desc, rot, partial, dst, w0.lut_i8, rows, d.split_k }) |v| args.add(v);
-                try launch_.launch(self.dense_dec1[i], .{ .grid = .{ .x = d.grid_x, .y = d.grid_y, .z = d.split_k }, .block = .{ .x = d.block_x } }, stream, &args);
+                inline for (.{ plan.desc, rot, partial, dst, w0.lut_i8, rows, d.split_k }) |v| args.add(v);
+                try launch_.launch(self.dense_dec1[plan.pair_idx], .{ .grid = .{ .x = d.grid_x, .y = d.grid_y, .z = d.split_k }, .block = .{ .x = d.block_x } }, stream, &args);
                 if (d.split_k == 1) return;
                 var reduce: launch_.Args = .{};
-                inline for (.{ desc, partial, dst, rows, d.split_k, d.reduce_scale }) |v| reduce.add(v);
-                try launch_.launch(self.dense_splitk_reduce, .{ .grid = .{ .x = (total_n + 255) / 256, .y = rows }, .block = .{ .x = 256 } }, stream, &reduce);
+                inline for (.{ plan.desc, partial, dst, rows, d.split_k, d.reduce_scale }) |v| reduce.add(v);
+                try launch_.launch(self.dense_splitk_reduce, .{ .grid = .{ .x = 1 + (plan.total_n - 1) / 256, .y = rows }, .block = .{ .x = 256 } }, stream, &reduce);
             }
         };
     };

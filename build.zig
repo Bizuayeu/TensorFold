@@ -74,7 +74,6 @@ pub fn build(b: *std.Build) void {
     @import("zig/build/decode_graph_host.zig").steps(b, selected_optimize orelse .Debug);
     @import("zig/build/verify_seal_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/espa_expert_stream_host.zig").steps(b, selected_optimize orelse .debug);
-    @import("zig/build/prefill_sched_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/packed_prefill_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/boot_profile_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/mode_sampling_host.zig").steps(b, selected_optimize orelse .debug);
@@ -86,18 +85,12 @@ pub fn build(b: *std.Build) void {
     @import("zig/build/kv_transfer_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/kv_compress_lossless_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/agent_hibernate_host.zig").steps(b, selected_optimize orelse .debug);
-    @import("zig/build/workspace_draft_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/suffix_drafter_host.zig").steps(b, selected_optimize orelse .debug);
-    @import("zig/build/bos_sink_guard_host.zig").steps(b, selected_optimize orelse .debug);
-    @import("zig/build/zero_trust_host.zig").steps(b, selected_optimize orelse .debug);
-    @import("zig/build/derive_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/arch_desc_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/mega_dispatch_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/tfdelta_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/tier_hud_host.zig").steps(b, selected_optimize orelse .debug);
-    @import("zig/build/cta_raster_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/tp_reduce_host.zig").steps(b, selected_optimize orelse .debug);
-    @import("zig/build/cold_start_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/stream_load_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/shm_prefix_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/prefix_tree_cow_host.zig").steps(b, selected_optimize orelse .debug);
@@ -107,7 +100,6 @@ pub fn build(b: *std.Build) void {
     @import("zig/build/prop_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/decode_os_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/chunked_batch_host.zig").steps(b, selected_optimize orelse .debug);
-    @import("zig/build/scope_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/env_seam_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/fluid_tune_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/lane_halt_host.zig").steps(b);
@@ -150,7 +142,6 @@ pub fn build(b: *std.Build) void {
     const optimize = selected_optimize orelse .fast;
     @import("zig/build/csa2_prune_host.zig").steps(b, selected_optimize orelse .debug);
     @import("zig/build/gumbel_verify_host.zig").steps(b, selected_optimize orelse .debug);
-    @import("zig/build/refined_host.zig").steps(b, selected_optimize orelse .debug);
     // Nemotron's draft vocabulary (zig/src/families/nemotron/draft_ids.txt), for every backend
     const ids_files = b.addWriteFiles();
     _ = ids_files.addCopyFile(b.path("zig/src/families/nemotron/draft_ids.txt"), "draft_ids.txt");
@@ -303,6 +294,7 @@ pub fn build(b: *std.Build) void {
     @import("zig/build/flashnext_batch_host.zig").tests(b, test_step);
     @import("zig/build/lfm3_host.zig").steps(b, test_step, selected_optimize orelse .debug);
     @import("zig/build/molmo3_host.zig").steps(b, test_step);
+    @import("zig/build/river1_host.zig").steps(b, test_step, selected_optimize orelse .debug);
     @import("zig/build/qwen3_asr_host.zig").steps(b, test_step);
     @import("zig/build/parakeet_tdt_host.zig").steps(b, test_step);
     @import("zig/build/cohere_asr_v2_host.zig").steps(b, test_step);
@@ -333,6 +325,7 @@ pub fn build(b: *std.Build) void {
     // MOSS-Image's schedule against torch's, host computations on every platform
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/src/families/moss_image/schedule.zig"), .target = target }) })).step);
     @import("zig/build/diffusion_host.zig").steps(b, test_step);
+    @import("zig/build/ltx2_host.zig").steps(b, test_step);
     @import("zig/build/metal_cost_host.zig").compile(b, draft_ids);
     if (b.graph.host.result.os.tag != .macos) {
         const admission_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .macos });
@@ -527,7 +520,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&warning_run.step);
     b.step("test-learn-warning", "CPU production-log refusal, backoff and recovery test").dependOn(&warning_run.step);
     grammar_build.steps(b, target, xgrammar, lanes_cpu);
-    grammar_build.hostTests(b, test_step, lanes_cpu);
     contract_build.hostTests(b, gemma4_contract_host, selected_optimize orelse .Debug);
     @import("zig/build/startup_states_timing.zig").step(b);
     // the CPU-only fake server and engine-less CLI (zig build server-cpu), behind zig/tests/server/build.sh
@@ -543,6 +535,7 @@ pub fn build(b: *std.Build) void {
     @import("zig/build/cuda_round_attribution_host.zig").wire(b, test_step);
     @import("zig/build/template_prefix.zig").add(b, test_step);
     @import("zig/build/cpu.zig").steps(b, target, optimize, build_options, cuda_options.strip, test_step);
+    grammar_build.hostTests(b, test_step, lanes_cpu, selected_optimize orelse .debug, with_hip);
     @import("zig/build/peer_fabric.zig").steps(b);
     myelin_opt.steps(b, optimize, test_step);
     @import("zig/build/mem_governor_host.zig").wire(b);

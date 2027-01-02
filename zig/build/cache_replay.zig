@@ -25,6 +25,10 @@ pub fn steps(b: *std.Build) void {
         const focused = b.addTest(.{ .root_module = module, .filters = &.{ "head message starts:", "cuts picks the latest" } });
         message_starts.dependOn(&b.addRunArtifact(focused).step);
     }
+    const shared_tail = b.step("test-prompt-shared-tail-host", "Shared system-prompt protection and tail-edit prefix reuse in Debug and ReleaseSafe");
+    for ([_]*std.Build.Module{ cache_debug, cache }) |module| {
+        shared_tail.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module, .filters = &.{ "shared prefix:", "tail edit:" } })).step);
+    }
     const budget_tests = b.addTest(.{ .root_module = cache_debug, .filters = &.{"cache budget fallback:"} });
     b.step("test-prompt-cache-budget-host", "Affordable legal cold checkpoints and exact state reuse without devices").dependOn(&b.addRunArtifact(budget_tests).step);
     const miss_tests = b.addTest(.{ .root_module = cache_debug, .filters = &.{"miss reasons:"} });
@@ -37,6 +41,11 @@ pub fn steps(b: *std.Build) void {
     for ([_]*std.Build.Module{ cache_debug, cache }) |module| {
         const point_tests = b.addTest(.{ .root_module = module, .filters = &.{"durable point:"} });
         point.dependOn(&b.addRunArtifact(point_tests).step);
+    }
+    const trust = b.step("test-cache-trust-host", "SSD cache unavailability, miss attribution, and shared-prefix safety in Debug and ReleaseSafe");
+    for ([_]*std.Build.Module{ cache_debug, cache }) |module| {
+        const trust_tests = b.addTest(.{ .root_module = module, .filters = &.{"cache trust:"} });
+        trust.dependOn(&b.addRunArtifact(trust_tests).step);
     }
     const agent = b.addExecutable(.{ .name = "tf-cache-agent-replay", .root_module = b.createModule(.{ .root_source_file = b.path("zig/cache_agent_replay.zig"), .target = target, .optimize = .ReleaseSafe, .link_libc = true, .imports = imports }) });
     const agent_run = b.addRunArtifact(agent);

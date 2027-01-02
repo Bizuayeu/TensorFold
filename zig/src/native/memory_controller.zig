@@ -181,6 +181,7 @@ pub const Holder = struct {
                 };
             },
             .forget_parent => |pid| {
+                if (pid == 0) return .{ .err = "InvalidParentId" };
                 // durable first: on a failed write the bank is unchanged and the error is the result
                 const removed = b.forgetDurable(pid) catch |e| {
                     return .{ .err = @errorName(e) };
@@ -191,6 +192,62 @@ pub const Holder = struct {
                     .bytes = b.last_bytes,
                     .deltas = b.pending_deltas,
                     .clusters = @intCast(b.cluster_index.n_clusters),
+                };
+            },
+            .forget_parent_detailed => |x| {
+                const d = x.detail;
+                d.err = null;
+                d.removed = 0;
+                d.restored_total = 0;
+                d.published = false;
+                d.ids.clearRetainingCapacity();
+                if (x.parent_id == 0) {
+                    d.err = "InvalidParentId";
+                    return .{ .err = d.err };
+                }
+                var out: mem.bank.ForgetOutcome = .{};
+                const hook: ?mem.bank.Precommit = if (x.before_commit) |bc| .{ .ctx = bc.ctx, .persist = bc.persist } else null;
+                b.forgetDurableDetailed(x.parent_id, d.gpa, &d.ids, &out, hook) catch |e| {
+                    d.removed = out.removed;
+                    d.restored_total = out.restored_total;
+                    d.published = out.published;
+                    d.err = @errorName(e);
+                    return .{
+                        .err = d.err,
+                        .units = b.activeUnitCount(),
+                        .affected = out.removed,
+                        .bytes = b.last_bytes,
+                        .deltas = b.pending_deltas,
+                        .clusters = @intCast(b.cluster_index.n_clusters),
+                        .version = b.version,
+                    };
+                };
+                d.removed = out.removed;
+                d.restored_total = out.restored_total;
+                d.published = out.published;
+                return .{
+                    .units = b.activeUnitCount(),
+                    .affected = out.removed,
+                    .bytes = b.last_bytes,
+                    .deltas = b.pending_deltas,
+                    .clusters = @intCast(b.cluster_index.n_clusters),
+                    .version = b.version,
+                };
+            },
+            .sync_bank_dir => {
+                mem.store.syncDir(b.io, b.dir) catch |e| return .{ .err = @errorName(e) };
+                return .{};
+            },
+            .parent_active => |pid| {
+                const s = b.parentState(pid);
+                return .{
+                    .units = b.activeUnitCount(),
+                    .parent_units = s.units,
+                    .parent_active_units = s.active,
+                    .bytes = b.last_bytes,
+                    .deltas = b.pending_deltas,
+                    .clusters = @intCast(b.cluster_index.n_clusters),
+                    .version = b.version,
                 };
             },
             .clear_all => {
@@ -214,6 +271,24 @@ pub const Holder = struct {
         }
     }
 };
+
+test "folded delete: recovery sync requires the bank directory itself, not its parent" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(root);
+    const dir = try std.fs.path.join(t.allocator, &.{ root, "bank" });
+    defer t.allocator.free(dir);
+    const bank = try mem.Bank.init(t.allocator, t.io, dir, undefined);
+    defer bank.deinit();
+    var holder: Holder = .{ .gpa = t.allocator, .bank = bank };
+    const ctrl = holder.controller();
+    try t.expectEqualStrings("FileNotFound", ctrl.exec(ctrl.ctx, &.sync_bank_dir).err.?);
+    try tmp.dir.createDir(t.io, "bank", .default_dir);
+    try t.expect(ctrl.exec(ctrl.ctx, &.sync_bank_dir).err == null);
+}
 
 /// Legacy pocket slide opt-in (`TF_SLIDE_LEGACY`, checked at startup with --slide); folded memory is the default.
 pub fn useLegacyPocket() bool {

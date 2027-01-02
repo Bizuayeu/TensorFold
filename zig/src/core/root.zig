@@ -1,12 +1,10 @@
 //! Backend-neutral engine parts: checkpoint files, the CUDA draft-depth rule, the copy index, the tokenizer.
 pub const boot_progress = @import("boot_progress/root.zig");
-pub const bos_sink_guard = @import("bos_sink_guard/root.zig");
 pub const graph_tp = @import("graph_tp/root.zig");
 pub const draft_tree_budget = @import("draft_tree_budget/root.zig");
 pub const spec_tree_universal = @import("spec_tree_universal/root.zig");
 pub const moe_hetero = @import("moe_hetero/root.zig");
 pub const mode_sampling = @import("mode_sampling/root.zig");
-pub const zero_trust = @import("zero_trust/root.zig");
 pub const model_check = @import("model_check/root.zig");
 pub const myelin_day0_admit = if (@import("myelin_build_options").enabled) @import("tf_myelin_day0_admit") else struct {
     pub fn config(_: @import("std").mem.Allocator, _: []const u8, _: *[]const u8) !?void {
@@ -19,10 +17,8 @@ pub const benchmark_group = @import("benchmark_group.zig");
 pub const ue8m0_codec = @import("ue8m0_codec/root.zig");
 pub const tier_hud = @import("tier_hud/root.zig");
 pub const espa_expert_stream = @import("espa_expert_stream/root.zig");
-pub const prefill_sched = @import("prefill_sched/root.zig");
 pub const kv_compress_lossless = @import("kv_compress_lossless");
 pub const prop = @import("prop/root.zig");
-pub const refined = @import("refined/root.zig");
 pub const stream_load = @import("stream_load/root.zig");
 pub const stream_load_files = @import("stream_load_files.zig");
 pub const boot_card = @import("fluid/boot_card.zig");
@@ -81,7 +77,6 @@ pub const y4m = @import("y4m.zig"); // BT.709 YUV4MPEG2 out, beside the decoders
 pub const proposal_vocab = @import("proposal_vocab.zig");
 pub const ids_json = @import("ids_json.zig");
 pub const json_typed = @import("json_typed.zig");
-pub const derive = @import("derive/root.zig");
 pub const affine4_host = @import("affine4_host.zig");
 pub const affine4_fold = @import("affine4_fold.zig");
 pub const shard_edit = @import("shard_edit.zig");
@@ -166,18 +161,14 @@ pub const resource_limits = @import("resource_limits");
 /// Serving startup's OOM score selection, shared by the checkpoint CLI and the server flags.
 pub const oom_score = @import("oom_score.zig");
 pub const scale_pairs = @import("scale_pairs.zig");
-pub const scope = @import("scope/root.zig");
 pub const cuda_vmm_sleep = @import("cuda_vmm_sleep.zig");
 pub const cuda_vmm_sleep_cuda = @import("cuda_vmm_sleep_cuda.zig");
 
 test {
-    _ = zero_trust;
-    _ = bos_sink_guard;
     _ = stream_load_files;
     _ = boot_card;
     _ = ue8m0_codec;
     _ = espa_expert_stream;
-    _ = prefill_sched;
     _ = rope_words;
     _ = nanbeige43;
     _ = weight_only.split;

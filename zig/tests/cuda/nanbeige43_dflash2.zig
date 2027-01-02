@@ -111,7 +111,7 @@ pub fn run(gpu: check.Gpu, args: []const [:0]const u8) !void {
 /// The drafter declares its form and holds it: the selector's projection in BF16, every other matrix as `mode`.
 fn holds(x: anytype, mode: cuda.qmmf.Mode) !void {
     const want: df.operators.Mode = if (mode == .bf16) .bf16_reference else .prepared_q4_reference;
-    if (x.inner.preparation.mode != want or x.ops.mode != want) return error.DraftForm;
+    if (x.inner.preparation.mode != want or x.ops.mode != want or x.ops.head_copy != null) return error.DraftForm;
     var it = x.ops.bound.iterator();
     while (it.next()) |e| switch (e.value_ptr.*) {
         .lane => |w| if (w.mode != if (e.key_ptr.* == @intFromPtr(x.graph.hidden_projection.bytes.ptr)) .bf16 else mode) return error.DraftForm,
@@ -120,7 +120,7 @@ fn holds(x: anytype, mode: cuda.qmmf.Mode) !void {
     for (x.ops.fused.items) |w| if (w.mode != mode) return error.DraftForm;
 }
 
-/// Every rounded matrix of the draft, and one of edge values: on the device the host rule's bytes.
+/// Every rounded matrix of the draft, one of edge values and a copy of a lane's: on the device the host rule's bytes.
 fn rounded(a: std.mem.Allocator, x: anytype) !void {
     const g = &x.graph;
     const Tensor = @TypeOf(g.fusion);
@@ -154,7 +154,7 @@ fn rounded(a: std.mem.Allocator, x: anytype) !void {
     for (&bits, edge) |*b, v| b.* = @intCast(@as(u32, @bitCast(v)) >> 16);
     var buffers: dense.bf16_weights.Buffers = .{};
     defer buffers.deinit(a);
-    var stage = try cuda.DeviceBuffer.alloc(x.b.d, 1024);
+    var stage = try cuda.DeviceBuffer.alloc(x.b.d, dense.nvfp4_draft.stageBytes(1154, 64));
     defer stage.free();
     var pack = try cuda.modelopt.Packer.load(x.b.d);
     defer pack.unload();
@@ -165,7 +165,11 @@ fn rounded(a: std.mem.Allocator, x: anytype) !void {
     try stage.upload(0, std.mem.sliceAsBytes(&bits));
     const w = try rounder.lane(l, 2, 64);
     try same(arena.allocator(), x.b.d, w, std.mem.sliceAsBytes(&bits), 64);
-    std.debug.print("--drafter-bits 4: {d} matrices hold the host rule's bytes\n", .{made.items.len + 1});
+    var part = g.fusion; // more rows than a copy takes at a time, and not whole tiles of them
+    part.shape[0..2].* = .{ 1154, 64 };
+    part.bytes = part.bytes[0 .. 1154 * 64 * 2];
+    try same(arena.allocator(), x.b.d, try rounder.copy(l, try l.lane(&.{part}, 64)), part.bytes, 64);
+    std.debug.print("--drafter-bits 4: {d} matrices hold the host rule's bytes\n", .{made.items.len + 2});
 }
 
 /// `w` on the device against the host rule over the BF16 rows it was made of.

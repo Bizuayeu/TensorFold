@@ -10,6 +10,22 @@ pub const default_workspace_bytes: usize = 32 << 20;
 pub const max_logit_rows: usize = 128;
 pub const logit_tile_rows: usize = 16;
 
+/// Rows of ancestor masks and stream bases a verify pass can hold for draft trees.
+pub const TreeTables = struct {
+    mask_rows: usize,
+    bases: usize,
+
+    pub fn bytes(tt: TreeTables) [2]u64 {
+        return .{ tt.mask_rows * @sizeOf(u16), tt.bases * @sizeOf(i64) };
+    }
+};
+pub const shared_trees: TreeTables = .{ .mask_rows = max_logit_rows, .bases = 64 };
+
+/// NVFP4 takes several streams' trees in a pass; every other format one 16-row tree.
+pub fn treeTables(cfg: *const Config) TreeTables {
+    return if (cfg.quant == .modelopt_nvfp4) shared_trees else .{ .mask_rows = 16, .bases = 2 };
+}
+
 pub fn logitBufferRows(cfg: *const Config, max_batch_rows: usize) usize {
     const cap = if (cfg.quant == .fractional_q4) logit_tile_rows else max_logit_rows;
     return @min(max_batch_rows, cap);
@@ -115,10 +131,12 @@ fn nvfp4TextBytes(cfg: *const Config) !u64 {
     const kv_dim = try std.math.mul(u64, cfg.kv_heads, cfg.head_dim);
     const inter: u64 = cfg.intermediate;
     const embed = try std.math.mul(u64, cfg.vocab, h / 2 + h / cfg_mod.nvfp4_group_size);
-    const top = try std.math.add(u64, try std.math.add(u64, embed, try nvfp4MatrixBytes(cfg.vocab, h)), h * 2);
+    const head: u64 = if (cfg.tp.rank == 0) try nvfp4MatrixBytes(cfg.vocab, h) else 0; // rank 0's alone at --tp
+    const top = try std.math.add(u64, try std.math.add(u64, embed, head), h * 2);
     var per: u64 = h * 2 * 4;
     per = try std.math.add(u64, per, 2 * try nvfp4MatrixBytes(q_dim, h) + 2 * try nvfp4MatrixBytes(kv_dim, h));
-    per = try std.math.add(u64, per, try nvfp4MatrixBytes(h, q_dim) + try nvfp4MatrixBytes(h, inter));
+    const w: u64 = cfg.tp.world; // a rank's o and down: its share of the output rows, over every input
+    per = try std.math.add(u64, per, try nvfp4MatrixBytes(h / w, q_dim * w) + try nvfp4MatrixBytes(h / w, inter * w));
     per = try std.math.add(u64, per, 2 * try nvfp4MatrixBytes(inter, h));
     return std.math.add(u64, top, try std.math.mul(u64, per, cfg.layers));
 }
@@ -241,11 +259,13 @@ pub fn scratchBytes(cfg: *const Config, max_batch_rows: usize) !u64 {
     const kv_proj = try std.math.mul(u64, try std.math.mul(u64, rows, kv_dim), try std.math.mul(u64, elem, 2));
     const mlp_bufs = try std.math.mul(u64, try std.math.mul(u64, rows, inter), try std.math.mul(u64, elem, 3));
     const logits_rows: u64 = @min(rows, max_logit_rows);
-    const logits_buf_rows: u64 = if (cfg.quant == .exl3) try alignUpChecked(logits_rows, 16) else logitBufferRows(cfg, max_batch_rows);
+    const head_rows: u64 = if (cfg.quant == .exl3) try alignUpChecked(logits_rows, 16) else logitBufferRows(cfg, max_batch_rows);
+    const logits_buf_rows: u64 = if (cfg.tp.rank == 0) head_rows else 0; // rank 0 holds the lm_head
     const logits_f32 = try std.math.mul(u64, try std.math.mul(u64, logits_buf_rows, cfg.vocab), 4);
     const picks = try std.math.mul(u64, logits_rows, 8);
     var sum: u64 = 0;
-    for ([_]u64{ meta, res_f32, normed, sublayer, q_gate_attn, kv_proj, mlp_bufs, logits_f32, picks }) |part| {
+    const trees: [2]u64 = if (cfg.quant == .modelopt_nvfp4) treeTables(cfg).bytes() else .{ 0, 0 };
+    for ([_]u64{ meta, res_f32, normed, sublayer, q_gate_attn, kv_proj, mlp_bufs, logits_f32, picks, trees[0], trees[1] }) |part| {
         sum = try std.math.add(u64, sum, try alignUpChecked(part, kv_align));
     }
     return sum;

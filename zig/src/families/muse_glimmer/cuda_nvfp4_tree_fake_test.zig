@@ -12,7 +12,7 @@ const abi = cuda.abi;
 const Rows = [*]u16;
 
 /// The kernels this GPU runs or records, by symbol; any other launch does nothing.
-pub const Op = enum(usize) { other = 1, embed, rope, kv_rows, attention, compact, argmax, walk, tree_walk };
+pub const Op = enum(usize) { other = 1, embed, rope, kv_rows, attention, compact, argmax, walk, tree_walk, taps_compact, taps, lane, context };
 const known = [_]struct { []const u8, Op, usize }{
     .{ "tf_mg_embed_nvfp4", .embed, 6 },
     .{ "tf_mg_rope_neox_kv_write", .rope, 15 },
@@ -22,6 +22,10 @@ const known = [_]struct { []const u8, Op, usize }{
     .{ "tf_mg_argmax_f32", .argmax, 4 },
     .{ "tf_mg_df_walk", .walk, 11 },
     .{ "tf_mg_df_tree_walk", .tree_walk, 13 },
+    .{ "tf_mg_df_taps_compact", .taps_compact, 4 },
+    .{ "tf_mg_post_norm_residual_fused", .taps, 18 },
+    .{ "tf_qmmf", .lane, 1 },
+    .{ "tf_mg_df_qk_norm_rope_kv", .context, 16 },
 };
 
 /// One launch with its argument values, so a captured graph replays what it recorded.
@@ -52,6 +56,8 @@ pub const Shape = enum { branches, chain, short_chain, nothing, mixed };
 pub const Walk = struct { max_nodes: usize, got: usize };
 
 const unrotated: u16 = 0xffff;
+/// A drafter context row nobody wrote.
+pub const empty: u16 = 0xffff;
 
 fn mix(h: u64, v: u64) u64 {
     const x = (h ^ v) *% 0x9E3779B97F4A7C15;
@@ -79,16 +85,29 @@ pub const Gpu = struct {
     /// A shared draft pass's inputs (cuda_df2_pair.zig Inputs), whose walks take their own stream's position.
     pair_in: u64 = 0,
     shared_walks: usize = 0,
+    shared_trees: usize = 0, // of `walks`, those of a shared pass
     pass_rows: usize = 0,
     state: [1024]u64 = undefined,
     refs: [4][]const u32 = @splat(&.{}),
+    taps: ?struct { at: u64, rows: usize, elems: usize } = null, // the drafter's tap rows, each its token and position
+    tapped: u64 = 0, // the tap rows the drafter projects next
+    context: [4][4096]u16 = @splat(@splat(empty)), // the tokens each slot's drafter context holds, by its ring's rows
     shape: Shape = .branches,
+    odds: f64 = 0, // the chance each candidate walk gives its likeliest token, which lands as often (0: `shape` rules)
+    barren: u32 = 0, // walks from a pending token this divides give no node (0: none)
+    chains: bool = false, // no walk of a shared pass gives a node, so its streams take chains
     corrupt: usize = 0,
+    uploads: std.ArrayList(struct { at: [*]const u8, len: usize, was: u64 }) = .empty, // async copies no wait has ended
+    waits: usize = 0,
+    fail_in: ?usize = null, // async uploads and launches until one fails (as not ready, which logs nothing)
+    overwritten: usize = 0, // host staging changed before such a wait
     linear_walks: usize = 0,
     walks: std.ArrayList(Walk) = .empty,
     log: std.ArrayList(Call) = .empty,
     capture: ?std.ArrayList(Call) = null,
     graphs: std.ArrayList(std.ArrayList(Call)) = .empty,
+    upload: @FieldType(cuda.abi.Api, "cuMemcpyHtoDAsync_v2") = undefined,
+    wait: @FieldType(cuda.abi.Api, "cuStreamSynchronize") = undefined,
 
     var active: ?*Gpu = null;
 
@@ -99,6 +118,10 @@ pub const Gpu = struct {
         const api = &g.host.drv.api;
         api.cuModuleGetFunction = getFunction;
         api.cuLaunchKernel = launchKernel;
+        g.upload = api.cuMemcpyHtoDAsync_v2;
+        g.wait = api.cuStreamSynchronize;
+        api.cuMemcpyHtoDAsync_v2 = uploadAsync;
+        api.cuStreamSynchronize = synchronize;
         api.cuStreamBeginCapture_v2 = beginCapture;
         api.cuStreamEndCapture = endCapture;
         api.cuGraphInstantiateWithFlags = instantiate;
@@ -113,6 +136,7 @@ pub const Gpu = struct {
         for (g.graphs.items) |*list| list.deinit(g.gpa);
         g.graphs.deinit(g.gpa);
         g.walks.deinit(g.gpa);
+        g.uploads.deinit(g.gpa);
         g.log.deinit(g.gpa);
         g.host.deinit();
         active = null;
@@ -124,6 +148,28 @@ pub const Gpu = struct {
         var n: usize = 0;
         for (g.log.items) |c| n += @intFromBool(c.op == op);
         return n;
+    }
+
+    fn uploadAsync(dst: abi.DevicePtr, src: ?*const anyopaque, n: usize, s: abi.Stream) callconv(.c) abi.Result {
+        const g = active.?;
+        if (g.fails()) return 600;
+        const at: [*]const u8 = @ptrCast(src.?);
+        g.uploads.append(g.gpa, .{ .at = at, .len = n, .was = std.hash.Wyhash.hash(0, at[0..n]) }) catch return 2;
+        return g.upload(dst, src, n, s);
+    }
+
+    fn fails(g: *Gpu) bool {
+        const left = g.fail_in orelse return false;
+        g.fail_in = if (left == 0) null else left - 1;
+        return left == 0;
+    }
+
+    fn synchronize(s: abi.Stream) callconv(.c) abi.Result {
+        const g = active.?;
+        g.waits += 1;
+        for (g.uploads.items) |u| g.overwritten += @intFromBool(std.hash.Wyhash.hash(0, u.at[0..u.len]) != u.was);
+        g.uploads.clearRetainingCapacity();
+        return g.wait(s);
     }
 
     fn getFunction(out: *abi.Function, _: abi.Module, cname: [*:0]const u8) callconv(.c) abi.Result {
@@ -138,6 +184,7 @@ pub const Gpu = struct {
     fn launchKernel(f: abi.Function, gx: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: abi.Stream, params: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
         const g = active.?;
         const op: Op = @fromBackingInt(@intCast(@intFromPtr(f)));
+        if (g.fails()) return 600;
         if (op == .other) return 0;
         var c: Call = .{ .op = op, .grid_x = gx };
         const count = for (known) |k| {
@@ -187,7 +234,10 @@ pub const Gpu = struct {
     }
 
     fn exec(g: *Gpu, c: Call) abi.Result {
-        g.log.append(g.gpa, c) catch return 2;
+        switch (c.op) {
+            .taps, .lane, .context => {},
+            else => g.log.append(g.gpa, c) catch return 2,
+        }
         switch (c.op) {
             .embed => g.embed(c),
             .rope => rope(c),
@@ -199,8 +249,23 @@ pub const Gpu = struct {
                 for (0..c.grid_x) |r| {
                     fk.ptrAs(u32, c.args[1])[r] = @intCast(g.state[from + r] % g.cfg.vocab);
                     fk.ptrAs(u32, c.args[2])[r] = 0;
+                    // the pick, then each id after it a step less likely
+                    for (0..g.cfg.vocab) |id| {
+                        const steps = (id + g.cfg.vocab - g.state[from + r] % g.cfg.vocab) % g.cfg.vocab;
+                        fk.ptrAs(f32, c.args[0])[r * g.cfg.vocab + id] = -@as(f32, @floatFromInt(steps));
+                    }
                 }
             },
+            .taps => g.writeTaps(c),
+            .taps_compact => for (1..c.size(2)) |i| {
+                const src: usize = @intCast((c.args[1] >> @intCast(i * 4)) & 15);
+                const n = c.size(3);
+                if (src != i) @memcpy(c.rows(0)[i * n ..][0..n], c.rows(0)[src * n ..][0..n]);
+            },
+            .lane => if (g.taps) |tp| {
+                if (c.args[0] >= tp.at and c.args[0] < tp.at + tp.rows * tp.elems * 2) g.tapped = c.args[0];
+            },
+            .context => g.absorb(c),
             .walk => g.walk(c),
             .tree_walk => g.treeWalk(c) catch return 2,
             .other => {},
@@ -223,6 +288,29 @@ pub const Gpu = struct {
                 row[1] = unrotated;
             }
             g.state[r] = 0;
+        }
+    }
+
+    fn writeTaps(g: *Gpu, c: Call) void {
+        const tp = g.taps orelse return;
+        if (c.args[5] == 0) return;
+        if (c.args[5] != tp.at) g.corrupt += 1;
+        for (0..c.grid_x) |r| {
+            const row = c.rows(5)[r * tp.elems ..];
+            row[0] = @intCast(fk.ptrAs(u32, g.sc.?.ids)[r]);
+            row[1] = @intCast(fk.ptrAs(i64, g.sc.?.positions)[r]);
+        }
+    }
+
+    /// The drafter's context rows; a tap written at another position than it is stored at is corrupt.
+    fn absorb(g: *Gpu, c: Call) void {
+        const tp = g.taps orelse return;
+        if (c.int(13) != 0) return; // a draft block's own rows
+        for (0..c.size(8)) |r| {
+            const tap = fk.ptrAs(u16, g.tapped)[r * tp.elems ..];
+            const pos: usize = @intCast(fk.ptrAs(i64, c.args[7])[r]);
+            if (tap[1] != pos) g.corrupt += 1;
+            g.context[c.size(11)][pos % c.size(12)] = tap[0];
         }
     }
 
@@ -274,10 +362,10 @@ pub const Gpu = struct {
             const pos = fk.ptrAs(i64, c.args[8])[r];
             if (c.rows(0)[r * q_row + 1] != @as(u16, @truncate(@as(u64, @bitCast(pos))))) g.corrupt += 1;
             var ancestors: [16]i64 = undefined;
+            var n: usize = 0;
             var first: i64 = pos + 1;
             if (c.args[9] != 0) {
                 first = fk.ptrAs(i64, c.args[10])[0];
-                var n: usize = 0;
                 for (0..16) |j| if (fk.ptrAs(u16, c.args[9])[r] >> @intCast(j) & 1 != 0) {
                     ancestors[n] = first + @as(i64, @intCast(j));
                     n += 1;
@@ -287,6 +375,10 @@ pub const Gpu = struct {
             var h: u64 = 7;
             var p: i64 = if (window > 0) @max(0, pos + 1 - window) else 0;
             while (p <= pos) : (p += 1) {
+                if (p - first >= @as(i64, @intCast(n))) {
+                    g.corrupt += 1; // its mask or base is another window's
+                    break;
+                }
                 const at_pos = if (p < first) p else ancestors[@intCast(p - first)];
                 const slot = if (window > 0) @mod(at_pos, slots) else at_pos;
                 const at = @as(usize, @intCast(slot)) * kv_row;
@@ -330,27 +422,93 @@ pub const Gpu = struct {
         return (tok + 1) % @as(u32, @intCast(g.cfg.vocab));
     }
 
+    /// Whether a walk is a shared pass's: it reads its pending token from that pass's inputs.
+    pub fn isShared(g: *const Gpu, c: Call) bool {
+        const anchors = g.pair_in + @offsetOf(pair.Inputs, "anchor");
+        return g.pair_in != 0 and c.args[5] >= anchors and c.args[5] < anchors + pair.width * 4;
+    }
+
     fn walk(g: *Gpu, c: Call) void {
         const anchors = g.pair_in + @offsetOf(pair.Inputs, "anchor");
-        const shared = g.pair_in != 0 and c.args[5] >= anchors and c.args[5] < anchors + pair.width * 4;
+        const shared = g.isShared(c);
         if (shared) g.shared_walks += 1 else g.linear_walks += 1;
         const at = if (shared) g.pair_in + (c.args[5] - anchors) * 2 else g.pos0_dev;
         const pos0: usize = @intCast(fk.ptrAs(i64, at)[0]);
         const right = 2 + pos0 % 7;
         for (0..c.size(7)) |i| {
             const tok = g.truth(pos0, fk.ptrAs(u32, c.args[5])[0], i + 1);
+            if (g.odds > 0) {
+                fk.ptrAs(u32, c.args[6])[i] = g.candidate(pos0 + i + 1, tok, 0);
+                continue;
+            }
             fk.ptrAs(u32, c.args[6])[i] = if (i < right) tok else g.wrong(tok);
         }
     }
 
+    /// Under `odds`, a candidate's chance by rank: each after the first has half the one before, within what is left.
+    fn chance(g: *const Gpu, rank: usize) f64 {
+        return if (rank == 0) g.odds else @min(g.odds, 1 - g.odds) * std.math.pow(f64, 0.5, @floatFromInt(rank));
+    }
+
+    /// The candidate of `rank` for the text's token at `pos`: that token itself as often as the rank's chance says.
+    fn candidate(g: *const Gpu, pos: usize, tok: u32, rank: usize) u32 {
+        var u = @as(f64, @floatFromInt(mix(mix(5, pos), tok) >> 11)) / (1 << 53);
+        for (0..rank) |r| u -= g.chance(r);
+        const lands = u >= 0 and u < g.chance(rank);
+        return if (lands) tok else (tok + 1 + @as(u32, @intCast(rank))) % @as(u32, @intCast(g.cfg.vocab));
+    }
+
+    /// tf_mg_df_tree_walk's growth over those candidates: the likeliest open node next, its children behind it.
+    fn bestFirst(g: *const Gpu, pos0: usize, pending: u32, most: usize, pr: tree.TreeParams, toks: [*]u32, parents: [*]i32) usize {
+        const Node = struct { chance: f64, level: usize, parent: i32, tok: u32 };
+        var open: [80]Node = undefined;
+        var len: usize = 0;
+        var from: Node = .{ .chance = 1, .level = 0, .parent = -1, .tok = pending };
+        var n: usize = 0;
+        while (n < most) : (n += 1) {
+            const kids: usize = @intCast(if (n == 0) pr.root_branch else pr.deep_branch);
+            const tok = g.truth(pos0, pending, from.level + 1);
+            for (0..kids) |rank| {
+                const p = from.chance * g.chance(rank);
+                if (from.level >= 15 or (p < pr.min_prob and (n > 0 or rank > 0))) break;
+                // a node off the text has no right child, whatever its token: the verify stops at it
+                open[len] = .{ .chance = p, .level = from.level + 1, .parent = @as(i32, @intCast(n)) - 1, .tok = g.candidate(pos0 + from.level + 1, tok, rank) };
+                len += 1;
+            }
+            if (len == 0) break;
+            var best: usize = 0;
+            for (open[0..len], 0..) |x, i| if (x.chance > open[best].chance or (x.chance == open[best].chance and x.level < open[best].level)) {
+                best = i;
+            };
+            from = open[best];
+            len -= 1;
+            open[best] = open[len];
+            toks[n] = from.tok;
+            parents[n] = from.parent;
+        }
+        return n;
+    }
+
     fn treeWalk(g: *Gpu, c: Call) !void {
+        if (g.isShared(c)) {
+            g.shared_trees += 1;
+            if (g.chains) {
+                fk.ptrAs(i32, c.args[8])[15] = 0;
+                return g.walks.append(g.gpa, .{ .max_nodes = @intCast(fk.ptrAs(tree.TreeParams, c.args[6])[0].max_nodes), .got = 0 });
+            }
+        }
         const pr = fk.ptrAs(tree.TreeParams, c.args[6])[0];
         const pending = fk.ptrAs(u32, c.args[5])[0];
         const pos0: usize = @intCast(pr.pos0);
         const most: usize = @intCast(@min(pr.max_nodes, c.int(9)));
         const toks = fk.ptrAs(u32, c.args[7]);
         const parents = fk.ptrAs(i32, c.args[8]);
-        const shape: Shape = if (g.shape != .mixed) g.shape else switch (pos0 % 4) {
+        if (g.odds > 0) {
+            const n = g.bestFirst(pos0, pending, most, pr, toks, parents);
+            parents[15] = @intCast(n);
+            return g.walks.append(g.gpa, .{ .max_nodes = @intCast(pr.max_nodes), .got = n });
+        }
+        const shape: Shape = if (g.barren != 0 and pending % g.barren == 0) .nothing else if (g.shape != .mixed) g.shape else switch (pos0 % 4) {
             0, 1 => .branches,
             2 => .chain,
             else => if (pos0 % 8 == 3) .short_chain else .nothing,

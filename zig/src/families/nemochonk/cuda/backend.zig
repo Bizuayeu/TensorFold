@@ -48,8 +48,7 @@ pub const CudaBackend = struct {
     slot_h_last: []u8,
     slot_verify_h: cuda.DeviceBuffer,
     values: []f32,
-    answers: [4096]struct { handle: u64 = 0, token: u32 = 0 } = @splat(.{}),
-    next: u64 = 0,
+    answers: lanes.gpu_full.AnswerRing = .{},
     healthy: std.atomic.Value(bool) = .init(true),
 
     pub fn ensureCtx(m: *const CudaBackend) !void {
@@ -351,12 +350,6 @@ pub const CudaBackend = struct {
         return helpers.drawToken(m.a, m.values, s, logits_f32, gpu_argmax, pos, mask);
     }
 
-    fn answer(m: *CudaBackend, token: u32) !u64 {
-        m.next = try std.math.add(u64, m.next, 1);
-        m.answers[m.next % m.answers.len] = .{ .handle = m.next, .token = token };
-        return m.next;
-    }
-
     fn first(ptr: *anyopaque, s: *lanes.Stream, pos: u64) !u64 {
         return firstMasked(ptr, s, pos, &.{});
     }
@@ -365,7 +358,7 @@ pub const CudaBackend = struct {
         const m = self(ptr);
         const slot = try m.find(s);
         if (pos != m.state.streams[slot].pos) return error.NemochonkPosition;
-        return m.answer(try m.draw(s, m.logits(slot), m.slots[slot].last_argmax, pos, mask));
+        return m.answers.push(try m.draw(s, m.logits(slot), m.slots[slot].last_argmax, pos, mask));
     }
 
     fn queueOne(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, pos: u64) !u64 {
@@ -382,27 +375,23 @@ pub const CudaBackend = struct {
         const is_greedy = (s.sampling == null or s.sampling.?.temperature <= 0);
         try m.sync.sendStep(m.k, .{ .kind = @backingInt(tp_mod.StepKind.decode1), .slot = slot, .p0 = token, .p1 = @intFromBool(is_greedy) }, &.{});
         try m.scratch.load(&m.state, &.{.{ .slot = slot, .rows = 1, .commit = true }}, &.{token}, m.stream);
-        if (try hs_backend.runDecode1Sample(m, slot, s, pos)) |picked| return m.answer(picked);
+        if (try hs_backend.runDecode1Sample(m, slot, s, pos)) |picked| return m.answers.push(picked);
         try m.graphs.runTargetDecode1(m.model, m.k, &m.state, &m.scratch, m.stream, is_greedy, m.tapCtx(), m.sync.tp);
+        if (m.taps) |*ts| try ts.recordOne(m.stream, slot, m.state.streams[slot].pos);
+        if (m.use_mtp) try m.scratch.queueHLastDownload(m.model.c.hidden, m.stream);
         const toks = try m.syncTokens(1);
         try m.sync.tp.check();
-        if (m.taps) |*ts| try ts.recordOne(m.stream, slot, m.state.streams[slot].pos);
         m.slots[slot].last_argmax = toks[0];
         if (!is_greedy) {
             try m.scratch.logits.download(0, std.mem.sliceAsBytes(m.logits(slot)));
         }
-        if (m.use_mtp) {
-            try m.scratch.h_final.download(0, m.hLastBytes(slot));
-        }
+        if (m.use_mtp) @memcpy(m.hLastBytes(slot), m.scratch.hLastSlice(m.model.c.hidden));
         m.state.advance(slot, 1, true, 1);
-        return m.answer(try m.draw(s, if (!is_greedy) m.logits(slot) else null, toks[0], pos, &.{}));
+        return m.answers.push(try m.draw(s, if (!is_greedy) m.logits(slot) else null, toks[0], pos, &.{}));
     }
 
     fn read(ptr: *anyopaque, handle: u64) !u32 {
-        const m = self(ptr);
-        const value = m.answers[handle % m.answers.len];
-        if (handle == 0 or value.handle != handle) return error.NemochonkStaleDraw;
-        return value.token;
+        return self(ptr).answers.read(handle) orelse error.NemochonkStaleDraw;
     }
 
     fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) !void {
@@ -448,17 +437,7 @@ pub const CudaBackend = struct {
             try m.scratch.load(&m.state, segments[0..windows.len], ids[0..total], m.stream);
         }
         if (try hs_backend.runVerifySample(m, windows, out, segments[0..windows.len], total, any_needs_logits, words)) return;
-        if (windows.len == 1) {
-            try m.graphs.runVerifySingle(m.model, m.k, &m.state, &m.scratch, m.stream, @intCast(total), !any_needs_logits, m.tapCtx(), m.sync.tp);
-        } else {
-            try forward.encodeTarget(m.model, m.k, &m.state, &m.scratch, m.stream, .{
-                .logits_rows = @intCast(total),
-                .argmax_only = !any_needs_logits,
-                .adaptive_topk = m.adaptive_topk,
-                .taps = m.tapCtx(),
-                .tp = m.sync.tp,
-            });
-        }
+        try m.graphs.runVerifySingle(m.model, m.k, &m.state, &m.scratch, m.stream, @intCast(total), !any_needs_logits, m.tapCtx(), m.sync.tp);
 
         // Keep verify h_final rows ON DEVICE (zero H2D/D2H roundtrip!) for MTP sync in `draft()`!
         const H: usize = m.model.c.hidden;
@@ -509,19 +488,14 @@ pub const CudaBackend = struct {
             slot_ids[i] = slot;
         }
         try m.sync.relayKeep(m.k, slot_ids[0..windows.len], paths);
-        var any_compacted = false;
         for (windows, paths) |w, path| {
             const slot = try m.find(w.stream);
             const rec = m.slots[slot];
             m.state.streams[slot].pos = rec.start;
             const packed_path = m.state.advancePath(slot, path);
             try tree_draft.compactDsaPath(m.model, m.k, &m.state, m.stream, slot, rec.start, path, packed_path);
-            for (path, 0..) |p, idx| if (p != idx) {
-                any_compacted = true;
-            };
             m.slots[slot].verified = 0;
         }
-        if (any_compacted) try m.stream.synchronize();
     }
 
     fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) !void {

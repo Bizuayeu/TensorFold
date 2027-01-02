@@ -565,10 +565,9 @@ test {
     _ = @import("confidential_frames_test.zig");
     _ = @import("confidential_libraries_test.zig");
     _ = @import("slide_policy_test.zig");
-}
-
-test {
     _ = @import("slide_pin_cli.zig");
+    _ = @import("gemini_translate_test.zig");
+    _ = @import("gemini_routes_test.zig");
     _ = @import("slide_usage_live_test.zig");
     _ = @import("copy_codec.zig");
     _ = @import("tool_boilerplate_draft_test.zig");
@@ -595,4 +594,5 @@ test {
     _ = @import("session_gate_test.zig");
     _ = @import("session_json.zig");
     _ = @import("session_files.zig");
+    _ = @import("memory_refusal_contract_test.zig");
 }
